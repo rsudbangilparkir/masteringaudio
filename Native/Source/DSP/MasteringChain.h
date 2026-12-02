@@ -27,6 +27,27 @@ struct MasteringChainSettings {
     LookaheadLimiterParams limiter;
 };
 
+// Immutable prepared coefficient snapshot built strictly OFF the audio thread
+// and transferred into the audio callback via WaitFreeTripleBuffer.
+struct PreparedChainSnapshot {
+    uint64_t version = 0;
+    bool globalBypass = false;
+    float inputGain = 1.0f;
+    float outputGain = 1.0f;
+    float emergencyCeil = 0.96605f;
+    int expectedLatencySamples = 0;
+
+    ParametricEQCoeffs eq;
+    DynamicEQCoeffs dynamicEq;
+    MultibandCoeffs multiband;
+    BroadbandCoeffs broadband;
+    GlueCoeffs glue;
+    HarmonicExciterCoeffs exciter;
+    StereoImagerCoeffs imager;
+    SoftClipperCoeffs clipper;
+    LookaheadLimiterCoeffs limiter;
+};
+
 struct ChainMeterSnapshot {
     float dynEqLowGrDb = 0.0f;
     float dynEqHighGrDb = 0.0f;
@@ -42,12 +63,32 @@ struct ChainMeterSnapshot {
 
 class MasteringChain {
 public:
+    // Control-thread ONLY: precomputes all biquad coeffs, envelopes, LUTs, and gains off the audio thread
+    static PreparedChainSnapshot prepareSnapshot(const MasteringChainSettings& s, double sampleRate, uint64_t version = 0) noexcept {
+        PreparedChainSnapshot out;
+        out.version = version;
+        out.globalBypass = s.globalBypass;
+        out.inputGain = dbToGain(std::clamp(s.inputGainDb, -24.0f, 24.0f));
+        out.outputGain = dbToGain(std::clamp(s.outputGainDb, -24.0f, 12.0f));
+        out.emergencyCeil = dbToGain(-0.3f);
+
+        out.eq = ParametricEQ::prepareCoeffs(s.eq, sampleRate);
+        out.dynamicEq = DynamicEQ::prepareCoeffs(s.dynamicEq, sampleRate);
+        out.multiband = MultibandCompressor::prepareCoeffs(s.multiband, sampleRate);
+        out.broadband = BroadbandCompressor::prepareCoeffs(s.broadband, sampleRate);
+        out.glue = GlueCompressor::prepareCoeffs(s.glue, sampleRate);
+        out.exciter = HarmonicExciter::prepareCoeffs(s.exciter, sampleRate);
+        out.imager = StereoImager::prepareCoeffs(s.imager, sampleRate);
+        out.clipper = SoftClipper::prepareCoeffs(s.clipper);
+        out.limiter = LookaheadLimiter::prepareCoeffs(s.limiter, sampleRate);
+        out.expectedLatencySamples = (s.globalBypass || !out.limiter.enabled) ? 0 : out.limiter.delaySamples;
+        return out;
+    }
+
     void prepare(double sampleRate, int maxBlockSize = 2048) noexcept {
         sampleRate_ = std::max(8000.0, sampleRate);
         smoothInputGain_.prepare(sampleRate_, 0.015f);
         smoothOutputGain_.prepare(sampleRate_, 0.015f);
-        smoothInputGain_.reset(dbToGain(settings_.inputGainDb));
-        smoothOutputGain_.reset(dbToGain(settings_.outputGainDb));
 
         eq_.prepare(sampleRate_);
         dynamicEq_.prepare(sampleRate_);
@@ -59,7 +100,8 @@ public:
         clipper_.prepare(sampleRate_);
         limiter_.prepare(sampleRate_, maxBlockSize);
 
-        setParameters(settings_);
+        const auto snap = prepareSnapshot(settings_, sampleRate_, 1);
+        applyPreparedSnapshotImmediate(snap);
     }
 
     void reset() noexcept {
@@ -74,30 +116,51 @@ public:
         limiter_.reset();
     }
 
-    // Real-time safe: POD copy + smoothed targets, zero heap allocations
+    // Convenience helper for single-threaded test harnesses
     void setParameters(const MasteringChainSettings& s) noexcept {
         settings_ = s;
-        smoothInputGain_.setTarget(dbToGain(std::clamp(s.inputGainDb, -24.0f, 24.0f)));
-        smoothOutputGain_.setTarget(dbToGain(std::clamp(s.outputGainDb, -24.0f, 12.0f)));
-        eq_.setParameters(s.eq);
-        dynamicEq_.setParameters(s.dynamicEq);
-        multiband_.setParameters(s.multiband);
-        broadband_.setParameters(s.broadband);
-        glue_.setParameters(s.glue);
-        exciter_.setParameters(s.exciter);
-        imager_.setParameters(s.imager);
-        clipper_.setParameters(s.clipper);
-        limiter_.setParameters(s.limiter);
+        applyPreparedSnapshot(prepareSnapshot(s, sampleRate_, activeSnap_.version + 1));
+    }
+
+    void applyPreparedSnapshotImmediate(const PreparedChainSnapshot& snap) noexcept {
+        activeSnap_ = snap;
+        smoothInputGain_.reset(snap.inputGain);
+        smoothOutputGain_.reset(snap.outputGain);
+        eq_.applyPreparedCoeffsImmediate(snap.eq);
+        dynamicEq_.applyPreparedCoeffs(snap.dynamicEq);
+        multiband_.applyPreparedCoeffs(snap.multiband);
+        broadband_.applyPreparedCoeffs(snap.broadband);
+        glue_.applyPreparedCoeffs(snap.glue);
+        exciter_.applyPreparedCoeffs(snap.exciter);
+        imager_.applyPreparedCoeffsImmediate(snap.imager);
+        clipper_.applyPreparedCoeffs(snap.clipper);
+        limiter_.applyPreparedCoeffsImmediate(snap.limiter);
+    }
+
+    // Real-time audio thread entry point: purely POD assignment + smooth parameter targets. Zero trig/exp/pow/alloc.
+    void applyPreparedSnapshot(const PreparedChainSnapshot& snap) noexcept {
+        activeSnap_ = snap;
+        smoothInputGain_.setTarget(snap.inputGain);
+        smoothOutputGain_.setTarget(snap.outputGain);
+        eq_.applyPreparedCoeffs(snap.eq);
+        dynamicEq_.applyPreparedCoeffs(snap.dynamicEq);
+        multiband_.applyPreparedCoeffs(snap.multiband);
+        broadband_.applyPreparedCoeffs(snap.broadband);
+        glue_.applyPreparedCoeffs(snap.glue);
+        exciter_.applyPreparedCoeffs(snap.exciter);
+        imager_.applyPreparedCoeffs(snap.imager);
+        clipper_.applyPreparedCoeffs(snap.clipper);
+        limiter_.applyPreparedCoeffs(snap.limiter);
     }
 
     int getLatencySamples() const noexcept {
-        return settings_.globalBypass ? 0 : limiter_.getLatencySamples();
+        return activeSnap_.globalBypass ? 0 : limiter_.getLatencySamples();
     }
 
     void process(float* chL, float* chR, int numSamples) noexcept {
         if (!chL || numSamples <= 0) return;
 
-        if (settings_.globalBypass) {
+        if (activeSnap_.globalBypass) {
             meters_ = ChainMeterSnapshot{};
             return;
         }
@@ -136,13 +199,13 @@ public:
         // 10. Lookahead True-Peak Limiter + Emergency Safety Limiter
         limiter_.process(chL, chR, numSamples);
 
-        // 11. Output Gain (smoothed) + final hard sanity check if emergency limiter active
-        const float emergencyCeil = dbToGain(-0.3f);
+        // 11. Output Gain (smoothed) + final emergency brickwall safeguard
+        const float emergencyCeil = activeSnap_.emergencyCeil;
         for (int i = 0; i < numSamples; ++i) {
             const float g = smoothOutputGain_.next();
             float outL = sanitizeSample(chL[i] * g);
             float outR = chR ? sanitizeSample(chR[i] * g) : outL;
-            if (settings_.limiter.emergencyLimiter) {
+            if (activeSnap_.limiter.emergencyLimiter) {
                 const float pk = std::max(std::abs(outL), std::abs(outR));
                 if (pk > emergencyCeil && pk > 1e-6f) {
                     const float trim = emergencyCeil / pk;
@@ -171,6 +234,7 @@ public:
 private:
     double sampleRate_ = 48000.0;
     MasteringChainSettings settings_;
+    PreparedChainSnapshot activeSnap_;
     SmoothParam smoothInputGain_, smoothOutputGain_;
 
     ParametricEQ eq_;

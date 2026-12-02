@@ -1,6 +1,9 @@
 #pragma once
 #include "AIBackend.h"
 #include "RuleBasedBaselineEngine.h"
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
 
 #ifdef HAS_ONNXRUNTIME
@@ -10,22 +13,29 @@
 namespace ai_master {
 
 // Optional ONNX Runtime neural inference backend.
-// Validates [1, 24] float32 input -> [1, 32] float32 parameter deltas.
-// If HAS_ONNXRUNTIME is not compiled in, or no valid .onnx model is loaded,
-// this cleanly falls back to RuleBasedBaselineEngine without throwing or blocking.
+// Thread-safety contract:
+//  - loadModel(), unloadModel(), and infer() synchronize access to Ort::Session via sessionMutex_.
+//  - NEVER invoked from the real-time audio callback (processBlock()). Only called from UI / AI worker threads.
+//  - Validates [1, 24] float32 input -> [>=14] float32 parameter deltas, falling back safely to RuleBasedBaselineEngine.
 class OnnxRuntimeEngine : public IAIBackend {
 public:
     const char* name() const noexcept override {
-        return modelLoaded_ ? "ONNX Runtime Neural Model" : "ONNX Unavailable (Rule-Based Fallback)";
+        return modelLoaded_.load(std::memory_order_acquire)
+            ? "ONNX Runtime Neural Model"
+            : "ONNX Unavailable (Rule-Based Fallback)";
     }
 
-    bool isNeuralModelLoaded() const noexcept override { return modelLoaded_; }
+    bool isNeuralModelLoaded() const noexcept override {
+        return modelLoaded_.load(std::memory_order_acquire);
+    }
 
     bool loadModel(const std::string& filePath) noexcept {
+        std::lock_guard<std::mutex> lock(sessionMutex_);
 #ifdef HAS_ONNXRUNTIME
         try {
             if (filePath.empty()) {
-                modelLoaded_ = false;
+                session_.reset();
+                modelLoaded_.store(false, std::memory_order_release);
                 lastStatus_ = "Empty model path";
                 return false;
             }
@@ -34,47 +44,60 @@ public:
             opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 #ifdef _WIN32
             std::wstring wpath(filePath.begin(), filePath.end());
-            session_ = std::make_unique<Ort::Session>(env_, wpath.c_str(), opts);
+            auto nextSession = std::make_unique<Ort::Session>(env_, wpath.c_str(), opts);
 #else
-            session_ = std::make_unique<Ort::Session>(env_, filePath.c_str(), opts);
+            auto nextSession = std::make_unique<Ort::Session>(env_, filePath.c_str(), opts);
 #endif
-            modelLoaded_ = true;
+            if (nextSession->GetInputCount() == 0 || nextSession->GetOutputCount() == 0) {
+                modelLoaded_.store(false, std::memory_order_release);
+                lastStatus_ = "ONNX model missing input/output tensors";
+                return false;
+            }
+            session_ = std::move(nextSession);
+            modelLoaded_.store(true, std::memory_order_release);
             modelPath_ = filePath;
             lastStatus_ = "ONNX model loaded";
             return true;
         } catch (const std::exception& e) {
-            modelLoaded_ = false;
+            session_.reset();
+            modelLoaded_.store(false, std::memory_order_release);
             lastStatus_ = std::string("ONNX load failed: ") + e.what();
             return false;
         } catch (...) {
-            modelLoaded_ = false;
+            session_.reset();
+            modelLoaded_.store(false, std::memory_order_release);
             lastStatus_ = "ONNX load failed (unknown error)";
             return false;
         }
 #else
         (void)filePath;
-        modelLoaded_ = false;
+        modelLoaded_.store(false, std::memory_order_release);
         lastStatus_ = "ONNX Runtime C++ SDK not linked; using Rule-Based fallback";
         return false;
 #endif
     }
 
     void unloadModel() noexcept {
+        std::lock_guard<std::mutex> lock(sessionMutex_);
 #ifdef HAS_ONNXRUNTIME
         session_.reset();
 #endif
-        modelLoaded_ = false;
+        modelLoaded_.store(false, std::memory_order_release);
         modelPath_.clear();
-        lastStatus_ = "Unloaded";
+        lastStatus_ = "Unloaded (Rule-Based fallback active)";
     }
 
-    const std::string& getLastStatus() const noexcept { return lastStatus_; }
+    std::string getLastStatus() const {
+        std::lock_guard<std::mutex> lock(sessionMutex_);
+        return lastStatus_;
+    }
 
     AIInferenceResult infer(const AnalysisSnapshot& analysis,
                             const BroadcastTargetConfig& target,
                             const MasteringChainSettings& baseline) noexcept override {
 #ifdef HAS_ONNXRUNTIME
-        if (modelLoaded_ && session_) {
+        std::lock_guard<std::mutex> lock(sessionMutex_);
+        if (modelLoaded_.load(std::memory_order_acquire) && session_) {
             try {
                 auto feat = FeatureVector24::extract(analysis, target);
                 if (!FeatureVector24::isValidFeatureArray(feat.data)) {
@@ -111,7 +134,6 @@ public:
                             res.confidence = 0.90f;
                             res.issueSummary = "ONNX neural adaptive mapping applied";
                             res.suggestedSettings = baseline;
-                            // Map normalized deltas [-1..1] safely to mastering DSP chain
                             res.suggestedSettings.eq.bands[1].gainDb = std::clamp(baseline.eq.bands[1].gainDb + raw[0] * 3.0f, -6.0f, 6.0f);
                             res.suggestedSettings.eq.bands[2].gainDb = std::clamp(baseline.eq.bands[2].gainDb + raw[1] * 3.0f, -6.0f, 6.0f);
                             res.suggestedSettings.eq.bands[4].gainDb = std::clamp(baseline.eq.bands[4].gainDb + raw[2] * 3.0f, -6.0f, 6.0f);
@@ -141,7 +163,8 @@ public:
     }
 
 private:
-    bool modelLoaded_ = false;
+    mutable std::mutex sessionMutex_;
+    std::atomic<bool> modelLoaded_{ false };
     std::string modelPath_;
     std::string lastStatus_ = "No ONNX model loaded (Rule-Based fallback active)";
     RuleBasedBaselineEngine fallback_;

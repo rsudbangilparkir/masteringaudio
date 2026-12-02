@@ -19,10 +19,12 @@ AIMasteringAudioProcessorEditor::AIMasteringAudioProcessorEditor(AIMasteringAudi
     addAndMakeVisible(bypassToggle_);
     addAndMakeVisible(emergencyToggle_);
     addAndMakeVisible(loadOnnxBtn_);
+    addAndMakeVisible(unloadOnnxBtn_);
     addAndMakeVisible(deviceSettingsBtn_);
 
     deviceSettingsBtn_.onClick = [this] { openAudioDeviceSettings(); };
     loadOnnxBtn_.onClick = [this] { loadOnnxModelDialog(); };
+    unloadOnnxBtn_.onClick = [this] { processor_.unloadOnnxModel(); };
 #if !JUCE_STANDALONE_APPLICATION
     deviceSettingsBtn_.setVisible(false);
 #endif
@@ -104,6 +106,8 @@ void AIMasteringAudioProcessorEditor::resized() {
     bypassToggle_.setBounds(header.removeFromLeft(85));
     emergencyToggle_.setBounds(header.removeFromLeft(155));
     loadOnnxBtn_.setBounds(header.removeFromLeft(110));
+    header.removeFromLeft(6);
+    unloadOnnxBtn_.setBounds(header.removeFromLeft(74));
     header.removeFromLeft(8);
     deviceSettingsBtn_.setBounds(header.removeFromLeft(110));
 
@@ -176,7 +180,7 @@ void AIMasteringAudioProcessorEditor::paint(juce::Graphics& g) {
     auto specInner = spectrumBox.reduced(14);
     auto aiHeader = specInner.removeFromTop(26);
     g.setColour(aiStatus_.fallbackActive ? juce::Colour(0xff38bdf8) : juce::Colour(0xff10b981));
-    g.drawText("AI: " + juce::String(aiStatus_.backendName) + " — " + juce::String(aiStatus_.lastDecision),
+    g.drawText("AI: " + juce::String(aiStatus_.backendName.c_str()) + " — " + juce::String(aiStatus_.lastDecision.c_str()),
                aiHeader, juce::Justification::left);
 
     // Draw 64-band live FFT spectrum bars

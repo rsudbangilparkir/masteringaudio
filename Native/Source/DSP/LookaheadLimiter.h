@@ -19,26 +19,59 @@ struct LookaheadLimiterParams {
     bool emergencyLimiter = true; // Final hard true-peak safety guard at -0.3 dBFS
 };
 
+struct LookaheadLimiterCoeffs {
+    bool enabled = true;
+    bool oversampling4x = true;
+    bool emergencyLimiter = true;
+    float driveGain = 1.0f;
+    float ceilingGain = 0.89125f;
+    float emergencyCeil = 0.96605f;
+    int delaySamples = 144;
+    float attackCoeff = 0.9f;
+    float releaseCoeff = 0.999f;
+};
+
 // Zero-allocation Lookahead True-Peak Limiter with Emergency Safety Brickwall.
 // Ring buffer uses fixed capacity sized for up to 192 kHz * 12 ms so processBlock never allocates.
 class LookaheadLimiter {
 public:
     static constexpr int kMaxRingSamples = 4096;
 
+    static LookaheadLimiterCoeffs prepareCoeffs(const LookaheadLimiterParams& p, double sampleRate) noexcept {
+        const double sr = std::max(8000.0, sampleRate);
+        LookaheadLimiterCoeffs out;
+        out.enabled = p.enabled;
+        out.oversampling4x = p.oversampling4x;
+        out.emergencyLimiter = p.emergencyLimiter;
+        out.driveGain = dbToGain(std::clamp(p.driveDb, 0.0f, 18.0f));
+        out.ceilingGain = dbToGain(std::clamp(p.ceilingDb, -6.0f, -0.05f));
+        out.emergencyCeil = dbToGain(-0.3f);
+
+        const int desiredDelay = static_cast<int>(std::round(
+            std::clamp(p.lookaheadMs, 0.0f, 10.0f) * 0.001 * sr));
+        out.delaySamples = std::clamp(desiredDelay, 0, kMaxRingSamples - 16);
+
+        out.releaseCoeff = static_cast<float>(std::exp(
+            -1.0 / (sr * std::max(15.0, static_cast<double>(p.releaseMs)) * 0.001)));
+        out.attackCoeff = static_cast<float>(std::exp(
+            -1.0 / (sr * std::max(0.2, static_cast<double>(p.attackMs)) * 0.001)));
+        return out;
+    }
+
     void prepare(double sampleRate, int maxBlockSize = 2048) noexcept {
         sampleRate_ = std::max(8000.0, sampleRate);
         (void)maxBlockSize;
         smoothDrive_.prepare(sampleRate_, 0.015f);
         smoothCeiling_.prepare(sampleRate_, 0.015f);
-        smoothDrive_.reset(dbToGain(std::clamp(params_.driveDb, 0.0f, 18.0f)));
-        smoothCeiling_.reset(dbToGain(std::clamp(params_.ceilingDb, -6.0f, -0.05f)));
+        smoothDelaySamples_.prepare(sampleRate_, 0.03f);
 
 #ifdef AI_MASTER_HAS_JUCE
         oversampler_.initProcessing(static_cast<size_t>(std::max(64, maxBlockSize)));
         oversampler_.reset();
 #endif
         reset();
-        setParameters(params_);
+        const auto c = prepareCoeffs(params_, sampleRate_);
+        applyPreparedCoeffsImmediate(c);
     }
 
     void reset() noexcept {
@@ -57,21 +90,26 @@ public:
 
     void setParameters(const LookaheadLimiterParams& p) noexcept {
         params_ = p;
-        smoothDrive_.setTarget(dbToGain(std::clamp(p.driveDb, 0.0f, 18.0f)));
-        smoothCeiling_.setTarget(dbToGain(std::clamp(p.ceilingDb, -6.0f, -0.05f)));
+        applyPreparedCoeffs(prepareCoeffs(p, sampleRate_));
+    }
 
-        const int desiredDelay = static_cast<int>(std::round(
-            std::clamp(p.lookaheadMs, 0.0f, 10.0f) * 0.001 * sampleRate_));
-        delaySamples_ = std::clamp(desiredDelay, 0, kMaxRingSamples - 16);
+    void applyPreparedCoeffsImmediate(const LookaheadLimiterCoeffs& c) noexcept {
+        coeffs_ = c;
+        smoothDrive_.reset(c.driveGain);
+        smoothCeiling_.reset(c.ceilingGain);
+        smoothDelaySamples_.reset(static_cast<float>(c.delaySamples));
+    }
 
-        releaseCoeff_ = static_cast<float>(std::exp(
-            -1.0 / (sampleRate_ * std::max(15.0, static_cast<double>(p.releaseMs)) * 0.001)));
-        attackCoeff_ = static_cast<float>(std::exp(
-            -1.0 / (sampleRate_ * std::max(0.2, static_cast<double>(p.attackMs)) * 0.001)));
+    // Real-time audio thread safe: zero trig/pow/exp calls; smoothly slews delay on lookahead change
+    void applyPreparedCoeffs(const LookaheadLimiterCoeffs& c) noexcept {
+        coeffs_ = c;
+        smoothDrive_.setTarget(c.driveGain);
+        smoothCeiling_.setTarget(c.ceilingGain);
+        smoothDelaySamples_.setTarget(static_cast<float>(c.delaySamples));
     }
 
     int getLatencySamples() const noexcept {
-        return params_.enabled ? delaySamples_ : 0;
+        return coeffs_.enabled ? coeffs_.delaySamples : 0;
     }
 
     void process(float* chL, float* chR, int numSamples) noexcept {
@@ -79,10 +117,10 @@ public:
 
         float minGrDb = 0.0f;
         bool emergencyHit = false;
-        const float emergencyCeil = dbToGain(-0.3f);
+        const float emergencyCeil = coeffs_.emergencyCeil;
 
-        if (!params_.enabled) {
-            if (params_.emergencyLimiter) {
+        if (!coeffs_.enabled) {
+            if (coeffs_.emergencyLimiter) {
                 for (int i = 0; i < numSamples; ++i) {
                     applyEmergencySafety(chL[i], chR ? &chR[i] : nullptr, emergencyCeil, emergencyHit);
                 }
@@ -95,11 +133,11 @@ public:
         for (int i = 0; i < numSamples; ++i) {
             const float drv = smoothDrive_.next();
             const float ceil = smoothCeiling_.next();
+            const float delayF = std::clamp(smoothDelaySamples_.next(), 0.0f, static_cast<float>(kMaxRingSamples - 16));
 
             const float inL = sanitizeSample(chL[i] * drv);
             const float inR = sanitizeSample((chR ? chR[i] : chL[i]) * drv);
 
-            // Shift 8-sample history for 4x windowed-sinc inter-sample True Peak lookahead detection
             for (int k = 0; k < 7; ++k) {
                 histL_[k] = histL_[k + 1];
                 histR_[k] = histR_[k + 1];
@@ -107,41 +145,39 @@ public:
             histL_[7] = inL;
             histR_[7] = inR;
 
-            const float tpL = params_.oversampling4x
-                ? sincTruePeak4x(histL_)
-                : std::abs(inL);
-            const float tpR = params_.oversampling4x
-                ? sincTruePeak4x(histR_)
-                : std::abs(inR);
+            const float tpL = coeffs_.oversampling4x ? sincTruePeak4x(histL_) : std::abs(inL);
+            const float tpR = coeffs_.oversampling4x ? sincTruePeak4x(histR_) : std::abs(inR);
             const float peakDet = std::max(tpL, tpR);
 
-            // Push current driven sample into lookahead delay ring
             ringL_[writePos_] = inL;
             ringR_[writePos_] = inR;
 
-            const int readPos = (writePos_ - delaySamples_ + kMaxRingSamples) % kMaxRingSamples;
-            const float delayedL = ringL_[readPos];
-            const float delayedR = ringR_[readPos];
+            // Fractional interpolated read pointer prevents clicks when lookaheadMs is automated
+            const int d0 = static_cast<int>(delayF);
+            const float frac = delayF - static_cast<float>(d0);
+            const int idx0 = (writePos_ - d0 + kMaxRingSamples) % kMaxRingSamples;
+            const int idx1 = (writePos_ - d0 - 1 + kMaxRingSamples) % kMaxRingSamples;
+
+            const float delayedL = ringL_[idx0] + (ringL_[idx1] - ringL_[idx0]) * frac;
+            const float delayedR = ringR_[idx0] + (ringR_[idx1] - ringR_[idx0]) * frac;
             writePos_ = (writePos_ + 1) % kMaxRingSamples;
 
-            // Compute required stereo-linked attenuation
             const float reqGain = (peakDet > ceil && peakDet > 1e-6f)
                 ? (ceil / peakDet)
                 : 1.0f;
 
-            // Instant/ultra-fast attack down toward reqGain, smooth release back toward 1.0
             if (reqGain < gainEnv_) {
-                gainEnv_ = (delaySamples_ > 8)
-                    ? (attackCoeff_ * gainEnv_ + (1.0f - attackCoeff_) * reqGain)
+                gainEnv_ = (coeffs_.delaySamples > 8)
+                    ? (coeffs_.attackCoeff * gainEnv_ + (1.0f - coeffs_.attackCoeff) * reqGain)
                     : reqGain;
             } else {
-                gainEnv_ = releaseCoeff_ * gainEnv_ + (1.0f - releaseCoeff_) * 1.0f;
+                gainEnv_ = coeffs_.releaseCoeff * gainEnv_ + (1.0f - coeffs_.releaseCoeff) * 1.0f;
             }
 
             float outL = delayedL * gainEnv_;
             float outR = delayedR * gainEnv_;
 
-            // Exact brickwall cap after envelope smoothing to prevent any transient overshoot
+            // Brickwall cap prevents any transient or residual overshoot above ceiling
             const float postPeak = std::max(std::abs(outL), std::abs(outR));
             float totalGain = gainEnv_;
             if (postPeak > ceil && postPeak > 1e-6f) {
@@ -151,7 +187,7 @@ public:
                 totalGain *= trim;
             }
 
-            if (params_.emergencyLimiter) {
+            if (coeffs_.emergencyLimiter) {
                 applyEmergencySafety(outL, &outR, emergencyCeil, emergencyHit);
             }
 
@@ -184,16 +220,14 @@ private:
 
     double sampleRate_ = 48000.0;
     LookaheadLimiterParams params_;
+    LookaheadLimiterCoeffs coeffs_;
     std::array<float, kMaxRingSamples> ringL_{};
     std::array<float, kMaxRingSamples> ringR_{};
     std::array<float, 8> histL_{};
     std::array<float, 8> histR_{};
     int writePos_ = 0;
-    int delaySamples_ = 144;
     float gainEnv_ = 1.0f;
-    float attackCoeff_ = 0.9f;
-    float releaseCoeff_ = 0.999f;
-    SmoothParam smoothDrive_, smoothCeiling_;
+    SmoothParam smoothDrive_, smoothCeiling_, smoothDelaySamples_;
     float lastGrDb_ = 0.0f;
     bool emergencyTriggered_ = false;
 

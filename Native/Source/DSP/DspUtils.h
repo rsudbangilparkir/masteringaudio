@@ -1,8 +1,10 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace ai_master {
 
@@ -156,15 +158,31 @@ struct SmoothParam {
 // ============================================================================
 // Stereo Envelope Follower & Soft-Knee Gain Computer
 // ============================================================================
+struct EnvelopeCoeffs {
+    float attCoeff = 0.99f;
+    float relCoeff = 0.999f;
+
+    static EnvelopeCoeffs calculate(double sampleRate, float attackMs, float releaseMs) noexcept {
+        const double sr = std::max(8000.0, sampleRate);
+        return {
+            static_cast<float>(std::exp(-1.0 / (sr * std::max(0.2, static_cast<double>(attackMs)) * 0.001))),
+            static_cast<float>(std::exp(-1.0 / (sr * std::max(5.0, static_cast<double>(releaseMs)) * 0.001)))
+        };
+    }
+};
+
 struct StereoEnvelope {
     float env = 0.0f;
     float attCoeff = 0.99f;
     float relCoeff = 0.999f;
 
     void prepare(double sampleRate, float attackMs, float releaseMs) noexcept {
-        const double sr = std::max(8000.0, sampleRate);
-        attCoeff = static_cast<float>(std::exp(-1.0 / (sr * std::max(0.2, static_cast<double>(attackMs)) * 0.001)));
-        relCoeff = static_cast<float>(std::exp(-1.0 / (sr * std::max(5.0, static_cast<double>(releaseMs)) * 0.001)));
+        applyCoeffs(EnvelopeCoeffs::calculate(sampleRate, attackMs, releaseMs));
+    }
+
+    void applyCoeffs(const EnvelopeCoeffs& c) noexcept {
+        attCoeff = c.attCoeff;
+        relCoeff = c.relCoeff;
     }
 
     void reset() noexcept { env = 0.0f; }
@@ -236,5 +254,98 @@ inline float sincTruePeak4x(const std::array<float, 8>& h) noexcept {
     m = std::max(m, std::abs(p3));
     return m;
 }
+
+// Fixed-capacity null-terminated string buffer (POD, zero heap allocations)
+template <size_t N>
+struct FixedText {
+    std::array<char, N> buf{};
+
+    FixedText() noexcept { buf[0] = '\0'; }
+
+    void set(const char* src) noexcept {
+        if (!src) { buf[0] = '\0'; return; }
+        size_t i = 0;
+        for (; i + 1 < N && src[i] != '\0'; ++i) {
+            buf[i] = src[i];
+        }
+        buf[i] = '\0';
+    }
+
+    const char* c_str() const noexcept { return buf.data(); }
+};
+
+// ============================================================================
+// Wait-Free Single-Producer / Single-Consumer Triple Buffer
+// Ownership rules:
+//  - Slot 0 initially owned by reader (readerIdx_ = 0)
+//  - Slot 1 initially spare in atomic state (spareIdx = 1, dirty = false)
+//  - Slot 2 initially owned by writer (writerIdx_ = 2)
+//  - Writer writes ONLY to slots_[writerIdx_], then atomically swaps writerIdx_
+//    with spareIdx (setting kDirtyBit). Writer NEVER touches readerIdx_.
+//  - Reader checks kDirtyBit; if set, atomically swaps readerIdx_ with spareIdx
+//    (clearing kDirtyBit) and reads ONLY slots_[readerIdx_].
+//  - Reader can safely be preempted mid-read without writer overwriting it.
+// ============================================================================
+template <typename T>
+class WaitFreeTripleBuffer {
+public:
+    WaitFreeTripleBuffer() noexcept {
+        reset(T{});
+    }
+
+    void reset(const T& initial) noexcept {
+        slots_[0] = initial;
+        slots_[1] = initial;
+        slots_[2] = initial;
+        readerIdx_ = 0;
+        writerIdx_ = 2;
+        state_.store(1u, std::memory_order_release); // spare = 1, dirty = 0
+        writeCount_.store(0, std::memory_order_release);
+    }
+
+    // Called ONLY by the single producer thread
+    void write(const T& value) noexcept {
+        slots_[writerIdx_] = value;
+        const uint8_t prev = state_.exchange(static_cast<uint8_t>(writerIdx_ | kDirtyBit), std::memory_order_acq_rel);
+        writerIdx_ = prev & kIndexMask;
+        writeCount_.fetch_add(1, std::memory_order_release);
+    }
+
+    // Called ONLY by the single consumer thread; returns true if a fresh snapshot was acquired
+    bool tryReadLatest(T& out) noexcept {
+        const uint8_t cur = state_.load(std::memory_order_acquire);
+        if ((cur & kDirtyBit) != 0) {
+            const uint8_t prev = state_.exchange(static_cast<uint8_t>(readerIdx_), std::memory_order_acq_rel);
+            readerIdx_ = prev & kIndexMask;
+            out = slots_[readerIdx_];
+            return true;
+        }
+        return false;
+    }
+
+    // Always provides the latest committed snapshot owned by the reader
+    const T& read() noexcept {
+        const uint8_t cur = state_.load(std::memory_order_acquire);
+        if ((cur & kDirtyBit) != 0) {
+            const uint8_t prev = state_.exchange(static_cast<uint8_t>(readerIdx_), std::memory_order_acq_rel);
+            readerIdx_ = prev & kIndexMask;
+        }
+        return slots_[readerIdx_];
+    }
+
+    uint64_t getWriteCount() const noexcept {
+        return writeCount_.load(std::memory_order_acquire);
+    }
+
+private:
+    static constexpr uint8_t kIndexMask = 0x03u;
+    static constexpr uint8_t kDirtyBit  = 0x04u;
+
+    std::array<T, 3> slots_{};
+    alignas(64) std::atomic<uint8_t> state_{ 1u };
+    alignas(64) uint8_t writerIdx_ = 2;
+    alignas(64) uint8_t readerIdx_ = 0;
+    std::atomic<uint64_t> writeCount_{ 0 };
+};
 
 } // namespace ai_master

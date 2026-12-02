@@ -11,17 +11,39 @@ struct HarmonicExciterParams {
     float mix = 0.20f;         // 0..1 parallel exciter blend
 };
 
-// High-frequency nonlinear harmonic exciter (HPF sideband -> asymmetric tanh/x^2 saturation + DC block)
+struct HarmonicExciterCoeffs {
+    bool enabled = true;
+    float drive = 0.22f;
+    float evenMix = 0.45f;
+    float mix = 0.20f;
+    BiquadCoeffs hpfCoeffs{};
+    BiquadCoeffs dcBlockCoeffs{};
+};
+
+// High-frequency nonlinear harmonic exciter (HPF sideband -> asymmetric tanh saturation + DC block)
 class HarmonicExciter {
 public:
+    static HarmonicExciterCoeffs prepareCoeffs(const HarmonicExciterParams& p, double sampleRate) noexcept {
+        HarmonicExciterCoeffs out;
+        out.enabled = p.enabled;
+        out.drive = std::clamp(p.drive, 0.0f, 1.0f);
+        out.evenMix = std::clamp(p.evenMix, 0.0f, 1.0f);
+        out.mix = std::clamp(p.mix, 0.0f, 1.0f);
+        const float cf = std::clamp(p.cutoffHz, 600.0f, 14000.0f);
+        out.hpfCoeffs = BiquadCoeffs::calculate(BiquadType::HighPass, sampleRate, cf, 0.7071f, 0.0f);
+        out.dcBlockCoeffs = BiquadCoeffs::calculate(BiquadType::HighPass, sampleRate, 45.0f, 0.7071f, 0.0f);
+        return out;
+    }
+
     void prepare(double sampleRate) noexcept {
-        sampleRate_ = sampleRate;
+        sampleRate_ = std::max(8000.0, sampleRate);
         reset();
-        smoothDrive_.prepare(sampleRate, 0.02f);
-        smoothMix_.prepare(sampleRate, 0.02f);
-        smoothDrive_.reset(std::clamp(params_.drive, 0.0f, 1.0f));
-        smoothMix_.reset(std::clamp(params_.mix, 0.0f, 1.0f));
-        setParameters(params_);
+        smoothDrive_.prepare(sampleRate_, 0.02f);
+        smoothMix_.prepare(sampleRate_, 0.02f);
+        const auto c = prepareCoeffs(params_, sampleRate_);
+        applyPreparedCoeffs(c);
+        smoothDrive_.reset(c.drive);
+        smoothMix_.reset(c.mix);
     }
 
     void reset() noexcept {
@@ -31,17 +53,22 @@ public:
 
     void setParameters(const HarmonicExciterParams& p) noexcept {
         params_ = p;
-        const float cf = std::clamp(p.cutoffHz, 600.0f, 14000.0f);
-        hpf_.coeffs = BiquadCoeffs::calculate(BiquadType::HighPass, sampleRate_, cf, 0.7071f, 0.0f);
-        dcBlock_.coeffs = BiquadCoeffs::calculate(BiquadType::HighPass, sampleRate_, 45.0f, 0.7071f, 0.0f);
-        smoothDrive_.setTarget(std::clamp(p.drive, 0.0f, 1.0f));
-        smoothMix_.setTarget(std::clamp(p.mix, 0.0f, 1.0f));
+        applyPreparedCoeffs(prepareCoeffs(p, sampleRate_));
+    }
+
+    // Real-time audio thread safe: zero trig/exp/pow calls
+    void applyPreparedCoeffs(const HarmonicExciterCoeffs& c) noexcept {
+        coeffs_ = c;
+        hpf_.coeffs = c.hpfCoeffs;
+        dcBlock_.coeffs = c.dcBlockCoeffs;
+        smoothDrive_.setTarget(c.drive);
+        smoothMix_.setTarget(c.mix);
     }
 
     void process(float* chL, float* chR, int numSamples) noexcept {
-        if (numSamples <= 0 || !params_.enabled) return;
+        if (numSamples <= 0 || !coeffs_.enabled) return;
 
-        const float evenAmt = std::clamp(params_.evenMix, 0.0f, 1.0f);
+        const float evenAmt = coeffs_.evenMix;
         for (int i = 0; i < numSamples; ++i) {
             const float inL = chL[i];
             const float inR = chR ? chR[i] : inL;
@@ -62,10 +89,8 @@ public:
             float satL = (std::tanh(hpL * pre + bias) - std::tanh(bias)) * norm;
             float satR = (std::tanh(hpR * pre + bias) - std::tanh(bias)) * norm;
 
-            // Remove any DC offset or sub-harmonic rumble from asymmetric nonlinearity
             dcBlock_.processSample(satL, satR);
 
-            // Blend harmonics back with subtle level compensation
             const float harmL = satL - hpL;
             const float harmR = satR - hpR;
 
@@ -77,6 +102,7 @@ public:
 private:
     double sampleRate_ = 48000.0;
     HarmonicExciterParams params_;
+    HarmonicExciterCoeffs coeffs_;
     StereoBiquad hpf_;
     StereoBiquad dcBlock_;
     SmoothParam smoothDrive_;

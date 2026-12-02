@@ -40,43 +40,43 @@ export const JUCE_PROJECT_FILES: JuceProjectFile[] = [
   {
     path: 'Native/Source/PluginProcessor.h',
     language: 'cpp',
-    summary: 'Real-time safe JUCE AudioProcessor header with pre-bound APVTS atomics, lock-free analyzers, and background AI thread.',
+    summary: 'Real-time safe JUCE AudioProcessor with APVTS listener, wait-free triple-buffered snapshots, and AsyncUpdater latency sync.',
     content: pluginProcessorHRaw,
   },
   {
     path: 'Native/Source/PluginProcessor.cpp',
     language: 'cpp',
-    summary: 'Zero-allocation processBlock(), APVTS layout, background FFT/LUFS/AI worker loop, and XML state save/restore.',
+    summary: 'Zero-allocation, zero-trig processBlock() consuming control-thread PreparedChainSnapshots and reporting latency on Message Thread.',
     content: pluginProcessorCppRaw,
   },
   {
     path: 'Native/Source/PluginEditor.h',
     language: 'cpp',
-    summary: 'Native JUCE UI header supporting Live Broadcast Mode, rotary DSP controls, and Standalone Audio I/O device dialog.',
+    summary: 'Native JUCE UI header supporting Live Broadcast Mode, rotary DSP controls, ONNX load/unload, and Standalone Audio I/O dialog.',
     content: pluginEditorHRaw,
   },
   {
     path: 'Native/Source/PluginEditor.cpp',
     language: 'cpp',
-    summary: 'Live Broadcast telemetry meters, 64-band FFT spectrum analyzer, .onnx loader, and Standalone AudioDeviceSelector.',
+    summary: 'Live Broadcast telemetry meters, 64-band FFT spectrum analyzer, .onnx loader/unloader, and Standalone AudioDeviceSelector.',
     content: pluginEditorCppRaw,
   },
   {
     path: 'Native/Source/DSP/MasteringChain.h',
     language: 'cpp',
-    summary: 'Complete 11-stage mastering pipeline (Input -> EQ -> DynEQ -> MB -> BB -> Glue -> Exciter -> Imager -> Clipper -> Limiter -> Output).',
+    summary: '11-stage mastering chain with off-audio-thread prepareSnapshot() coefficient builder and wait-free POD applyPreparedSnapshot().',
     content: masteringChainHRaw,
   },
   {
     path: 'Native/Source/DSP/DspUtils.h',
     language: 'cpp',
-    summary: 'Zero-allocation POD biquad filters, smooth parameter ramps, soft-knee envelope followers, and 4x Lanczos-3 True Peak.',
+    summary: 'Zero-allocation POD biquads, WaitFreeTripleBuffer<T>, FixedText<N>, smooth ramps, envelopes, and 4x Lanczos-3 True Peak.',
     content: dspUtilsHRaw,
   },
   {
     path: 'Native/Source/DSP/ParametricEQ.h',
     language: 'cpp',
-    summary: '7-band stereo parametric EQ with smoothed coefficient transitions.',
+    summary: '7-band stereo parametric EQ with control-thread prepareCoeffs() and 512-sample click-free output crossfade.',
     content: parametricEqHRaw,
   },
   {
@@ -136,7 +136,7 @@ export const JUCE_PROJECT_FILES: JuceProjectFile[] = [
   {
     path: 'Native/Source/Analysis/RealtimeAnalyzer.h',
     language: 'cpp',
-    summary: 'Lock-free SPSC audio FIFO + 4096-pt FFT spectrum analyzer + atomic double-buffered telemetry snapshot.',
+    summary: 'Lock-free SPSC audio FIFO + 4096-pt FFT spectrum analyzer + wait-free triple-buffered telemetry snapshot.',
     content: realtimeAnalyzerHRaw,
   },
   {
@@ -154,25 +154,25 @@ export const JUCE_PROJECT_FILES: JuceProjectFile[] = [
   {
     path: 'Native/Source/AI/OnnxRuntimeEngine.h',
     language: 'cpp',
-    summary: 'Optional ONNX Runtime C++ session loader with strict validation and automatic Rule-Based fallback.',
+    summary: 'Optional ONNX Runtime C++ session loader guarded by sessionMutex_ with automatic Rule-Based fallback.',
     content: onnxEngineHRaw,
   },
   {
     path: 'Native/Source/AI/AdaptiveBroadcastController.h',
     language: 'cpp',
-    summary: 'Off-audio-thread adaptive loop with silence gate, NaN guard, hysteresis, and lock-free snapshot exchange.',
+    summary: 'Off-audio-thread adaptive loop with silence gate, NaN guard, POD FixedText status, and wait-free triple-buffered snapshots.',
     content: adaptiveControllerHRaw,
   },
   {
     path: 'Native/Tests/DspUnitTests.cpp',
     language: 'cpp',
-    summary: 'Headless C++ unit tests verifying all DSP modules, BS.1770 calibration, 4x True Peak, AI controller, and FIFO.',
+    summary: 'Headless C++ unit tests verifying all DSP modules, LR4 summation, automation transitions, BS.1770 gating, and triple-buffer swaps.',
     content: dspTestsCppRaw,
   },
   {
     path: 'Native/Tests/LongDurationStabilityTest.cpp',
     language: 'cpp',
-    summary: 'Accelerated 2-hour continuous stream soak test (345,600,000 stereo samples @ 48 kHz) checking zero leaks & NaNs.',
+    summary: 'Long-duration stream stability test supporting both accelerated 2-hour mode and --wall-clock real-time CPU/underrun profiling.',
     content: soakTestCppRaw,
   },
 ];

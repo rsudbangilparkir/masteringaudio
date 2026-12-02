@@ -26,6 +26,7 @@ private:
     juce::ToggleButton emergencyToggle_{ "Emergency Limiter" };
     juce::TextButton deviceSettingsBtn_{ "Audio I/O..." };
     juce::TextButton loadOnnxBtn_{ "Load .ONNX..." };
+    juce::TextButton unloadOnnxBtn_{ "Unload" };
 
     juce::Slider inputGainSlider_, outputGainSlider_, limiterDriveSlider_, limiterCeilingSlider_, widthSlider_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attInGain_, attOutGain_, attLimDrive_, attLimCeil_, attWidth_;

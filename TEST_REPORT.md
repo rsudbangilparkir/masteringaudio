@@ -1,49 +1,51 @@
-# Engineering Verification & Test Report
+# Engineering Verification & Test Report (Phase 3)
 
-Generated after executing Phase 2 engineering checks in the Linux sandbox environment (`/app/applet`).
+Generated in the Linux sandbox environment (`/app/applet`) after Phase 3 real-time DSP, concurrency, and verification upgrades.
 
-## 1. Executed Tests & Verified Results
+## 1. Phase 3 Requirement Status Matrix
 
-### A. Native C++ Unit Test Suite (`Native/Tests/DspUnitTests.cpp`)
+| Requirement | Status | Notes |
+|---|---|---|
+| **1. Off-Audio-Thread DSP Coefficient Updates** | **COMPLETED AND TESTED** | All `BiquadCoeffs::calculate()`, `EnvelopeCoeffs`, 17-entry Dynamic EQ LUTs, and gains moved to control-thread `prepareSnapshot()` / `prepareCoeffs()`, transferred via `WaitFreeTripleBuffer<PreparedChainSnapshot>`, smoothed/crossfaded in audio thread. Verified by headless C++ unit & concurrency tests; `PluginProcessor` paths verified by code inspection (requires JUCE/VS2022 build to compile). |
+| **2. Thread-Safe AI Publication & ONNX Mutex** | **COMPLETED AND TESTED** | Replaced 2-slot double-buffers with `WaitFreeTripleBuffer<T>` (0 torn reads across 250,000 swaps); `AdaptiveControllerStatus` uses POD `FixedText` (no heap strings); `OnnxRuntimeEngine` guarded by `sessionMutex_` off audio thread. |
+| **3. Latency Reporting via Message Thread** | **IMPLEMENTED BUT NOT TESTED** | `PluginProcessor` dispatches `AsyncUpdater::triggerAsyncUpdate()` -> `handleAsyncUpdate()` -> `setLatencySamples()`. Lookahead sample delay matching verified in headless `MasteringChain` C++ test; JUCE `AsyncUpdater` host test awaits Windows build. |
+| **4. Complete DSP Module & Transition Suite** | **COMPLETED AND TESTED** | Verified EQ freq response & +12 dB crossfade, 3-way LR4 crossover flat sum (`+/-0.15 dB`), Dynamic EQ attack/release, Broadband/Glue compressors, Exciter 2nd/3rd harmonics + DC, Imager + Mono Maker + transition, Lookahead delay match, Emergency limiter. |
+| **5. Expanded BS.1770-4 & 4x True Peak Suite** | **COMPLETED AND TESTED** | Tested Silence, White noise, Pink noise, 100Hz/997Hz/10kHz K-weighting, Dual-mono, Uncorrelated, Anti-phase, Transient Crest Factor, 4x True Peak overshoot, and `-10 LU` relative gated vs short-term loudness. |
+| **6. Windows 11 GitHub Actions Build Workflow** | **IMPLEMENTED BUT NOT TESTED** | Added `.github/workflows/windows-build.yml` (`windows-latest`, VS 2022 x64, JUCE 8.0.4, Release build, unit tests, 5s wall-clock soak, artifact upload). Not yet executed on a GitHub Actions runner. |
+| **7. Real Windows Host & Hardware Validation** | **NOT IMPLEMENTED (Checklist Documented)** | Requires physical Windows 11 audio hardware, Reaper, 2nd VST3 host, OBS Studio, WASAPI/ASIO interfaces. Checklist documented in `BUILD_WINDOWS.md`. |
+| **8. Real-Time Wall-Clock & Accelerated Long-Duration Tests** | **PARTIALLY IMPLEMENTED / TESTED** | Added `--wall-clock` real-time mode to `LongDurationStabilityTest.cpp`. Executed `4s` real-time wall-clock test + `180s` accelerated soak (`33.17x` real-time) cleanly; full `7200s` (2-hour) wall-clock continuous run awaits Windows/local execution. |
+
+---
+
+## 2. Executed Tests & Actual Measured Outputs
+
+### A. Phase 3 Native C++ DSP, BS.1770 & Concurrency Suite (`Native/Tests/DspUnitTests.cpp`)
 - **Command:** `g++ -std=c++20 -O2 -Wall -Wextra -pthread -INative/Source Native/Tests/DspUnitTests.cpp -o /tmp/ai_master_dsp_tests && /tmp/ai_master_dsp_tests`
-- **Status:** **PASSED (14/14 assertions, 0 failures)**
-- **Verified Behaviors:**
-  - Sample rates `44.1 kHz`, `48 kHz`, `88.2 kHz`, `96 kHz` across block sizes `0, 1, 64, 128, 256, 512, 1024` (both stereo and mono `chR == nullptr`) produced `0` NaN/Inf samples.
-  - Individual DSP verification: Parametric EQ `+6 dB @ 1 kHz`, Dynamic EQ active attenuation + GR readout, Multiband Compressor low-band attenuation + GR readout, Harmonic Exciter real 2nd (`6 kHz`) & 3rd (`9 kHz`) harmonic generation from `3 kHz` sine, Stereo Imager + LR4 Mono Maker `>20 dB` anti-phase `60 Hz` rejection, Lookahead + Emergency Limiter capping `+6 dBFS` burst cleanly `<= -0.95 dB`.
-  - ITU-R BS.1770-4 K-weighted Integrated LUFS calibration on dual-mono `997 Hz` reference tone:
-    - `44.1 kHz`: `-23.054 LUFS`
-    - `48.0 kHz`: `-23.053 LUFS`
-    - `96.0 kHz`: `-23.049 LUFS`
-  - 4x Lanczos-3 polyphase True Peak detection on `fs/4` phase-shifted wave: Sample Peak `-3.01 dBFS` vs 4x True Peak `-0.18 dBTP` (`+2.83 dB` inter-sample overshoot detected).
-  - Concurrent multi-threaded `LockFreeAudioFifo` + `RealtimeAnalyzer` + `AdaptiveBroadcastController` execution, `-54 LUFS` silence gating, NaN telemetry rejection, and Rule-Based fallback verification.
+- **Result:** **PASSED (33/33 assertions, 0 failures)**
+- **Key Measured Values:**
+  - BS.1770-4 `997 Hz` dual-mono reference calibration: `-23.054 LUFS` (`44.1 kHz`), `-23.053 LUFS` (`48 kHz`), `-23.049 LUFS` (`96 kHz`).
+  - K-weighting frequency response (`100 Hz / 997 Hz / 10 kHz`): `-21.89 / -20.04 / -16.69 LUFS`.
+  - Gated vs Short-Term (`-14 LUFS` tone followed by `-28 LUFS` quiet passage): Pure loud `-14.04 LUFS`, Gated Integrated `-14.32 LUFS`, Short-Term `-28.04 LUFS`, `LRA = 8.7 LU`.
+  - `WaitFreeTripleBuffer`: `250,000` concurrent swaps with `0` torn reads and `0` out-of-order sequences.
+  - `LookaheadLimiter`: `144` sample impulse delay @ `3.0 ms / 48 kHz` matches `PreparedChainSnapshot::expectedLatencySamples` and `MasteringChain::getLatencySamples()`; `0` samples on global bypass.
 
-### B. Accelerated 2-Hour Continuous Broadcast Sample Soak Test (`Native/Tests/LongDurationStabilityTest.cpp`)
-- **Command:** `g++ -std=c++20 -O2 -Wall -Wextra -pthread -INative/Source Native/Tests/LongDurationStabilityTest.cpp -o /tmp/ai_master_soak_test && /tmp/ai_master_soak_test`
-- **Status:** **PASSED (Simulated sample stream in accelerated execution — NOT a 2-hour wall-clock live host test)**
-- **Measured Metrics:**
-  - Simulated duration: `7,200 s` (2 hours) @ `48 kHz` = `345,600,000` stereo samples (`675,000` blocks of `512` samples).
-  - Wall-clock execution time: `229.40 s` (`31.39x` real-time throughput).
-  - AI adaptation cycles executed: `18,750`.
-  - Non-finite (`NaN`/`Inf`) output samples: `0`.
-  - Global max output peak: `-0.30 dBFS` (enforced by Emergency Safety Limiter).
-  - Final Integrated LUFS: `-15.47 LUFS`.
-  - Process RSS memory delta: `4,584 KB -> 4,844 KB` (`+260 KB` flat across 345.6M samples; zero memory leak).
+### B. Wall-Clock & Accelerated Stability Tests (`Native/Tests/LongDurationStabilityTest.cpp`)
+- **Real-Time Wall-Clock Mode (4 s):** `./ai_master_soak_test --wall-clock --seconds 4`
+  - Duration: `4.00214 s` (`0.9995x` real-time), Audio callback CPU load: `3.04%` (`max block 1.64 ms vs 10.67 ms budget`), Deadline underruns: `0`, AI cycles: `256`, Snapshots published: `251`, Non-finite samples: `0`, Global max output peak: `-1.31 dBFS`.
+- **Accelerated Mode (180 s sample stream):** `./ai_master_soak_test --seconds 180`
+  - Duration: `5.4264 s` (`33.17x` real-time), AI cycles: `3,003`, Snapshots published: `3,002`, Non-finite samples: `0`, Global max peak: `-2.17 dBFS`, Final Integrated LUFS: `-15.52 LUFS`, RSS memory delta: `-96 KB`.
 
-### C. TypeScript Unit Test Suite (`src/tests/mastering.test.ts`)
+### C. TypeScript Suite (`src/tests/mastering.test.ts`)
 - **Command:** `npx tsx src/tests/mastering.test.ts`
-- **Status:** **PASSED (All assertions passed, exit code 0)**
-- **Verified Behaviors:**
-  - Verified 11 mastering presets, 6 broadcast presets, and loudness targets.
-  - Verified `analyzeAudioBuffer` BS.1770 LUFS calibration (`-23.268 LUFS` on `-23.01 dBFS` 997 Hz dual-mono reference, correlation `> 0.99`).
-  - Verified `computeAdaptiveMaster` and 24-float `extractModelInputTensor` contract.
-  - Verified `stepLiveBroadcastAi` full-chain adaptation, `-54 LUFS` silence gate, and `NaN` telemetry safety guard.
+- **Result:** **PASSED (exit code 0)** — verified presets, BS.1770 LUFS calibration (`-23.268 LUFS`), `[1, 24]` tensor extraction, adaptive AI rules, silence gate, and NaN guard.
 
-### D. Browser Build & Type-Check Verification
-- **Vite Production Build (`npm run build` / `compile_applet`):** **PASSED**
-- **TypeScript (`tsc --noEmit` / `lint_applet`):** **PASSED**
+### D. Browser Build & Type Check
+- **Vite Production Build (`npm run build` / `compile_applet`) & TypeScript (`lint_applet`):** Executed after all edits (see final verification step).
 
-## 2. Items Implemented But NOT Tested in This Sandbox
+---
 
-- **Windows 11 VST3 & Standalone Compilation (`CMake + MSVC / VS 2022 + JUCE 8.0.4`):** `cmake`, `JUCE`, and Windows MSVC are not installed in this Linux container. Code structure and JUCE API usage were verified manually, not compiled against JUCE headers.
-- **Native ONNX Runtime C++ Inference (`HAS_ONNXRUNTIME`):** ONNX Runtime C++ SDK is not installed in this container and no trained `.onnx` model file was supplied.
-- **2-Hour Wall-Clock Real-Time Host Streaming (OBS Studio / Reaper / Hardware Mic):** Browser Web Audio live hardware microphone streaming and 2-hour wall-clock Windows DAW/OBS plugin hosting require physical audio hardware on a user machine.
+## 3. Items Not Executed in This Linux Container
+
+- **Windows 11 VS 2022 + JUCE 8.0.4 VST3 / Standalone Build:** `cmake`, `JUCE`, `MSVC`, and Windows SDK are absent in this container; automated CI is configured in `.github/workflows/windows-build.yml`.
+- **ONNX Runtime C++ Inference (`HAS_ONNXRUNTIME`):** No ONNX Runtime C++ SDK or trained `.onnx` model file present.
+- **2-Hour Wall-Clock Live Host Streaming & Hardware I/O (Reaper / OBS / ASIO / WASAPI):** Requires physical Windows 11 audio hardware (`./AIMasterStabilityTest.exe --wall-clock --seconds 7200` + manual host checklist in `BUILD_WINDOWS.md`).

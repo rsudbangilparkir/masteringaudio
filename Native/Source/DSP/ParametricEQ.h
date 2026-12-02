@@ -1,6 +1,7 @@
 #pragma once
 #include "DspUtils.h"
 #include <array>
+#include <cstring>
 
 namespace ai_master {
 
@@ -25,107 +26,148 @@ struct ParametricEQParams {
     }};
 };
 
+struct ParametricEQCoeffs {
+    bool enabled = true;
+    std::array<bool, 7> bandEnabled{ true, true, true, true, true, true, true };
+    std::array<BiquadCoeffs, 7> coeffs{};
+};
+
 class ParametricEQ {
 public:
-    void prepare(double sampleRate) noexcept {
-        sampleRate_ = sampleRate;
+    static constexpr int kCrossfadeSamples = 512; // ~10.7 ms @ 48 kHz
+
+    // Control-thread only: computes all 7 biquad coefficient sets off the audio thread
+    static ParametricEQCoeffs prepareCoeffs(const ParametricEQParams& p, double sampleRate) noexcept {
+        ParametricEQCoeffs out;
+        out.enabled = p.enabled;
         for (size_t i = 0; i < 7; ++i) {
-            filters_[i].reset();
-            smoothGainDb_[i].prepare(sampleRate, 0.02f);
-            smoothFreq_[i].prepare(sampleRate, 0.02f);
-            smoothQ_[i].prepare(sampleRate, 0.02f);
+            const auto& b = p.bands[i];
+            out.bandEnabled[i] = b.enabled;
+            if (!p.enabled || !b.enabled) {
+                out.coeffs[i] = BiquadCoeffs::makeIdentity();
+            } else {
+                out.coeffs[i] = BiquadCoeffs::calculate(
+                    b.type,
+                    sampleRate,
+                    std::clamp(b.freqHz, 18.0f, 20000.0f),
+                    std::clamp(b.q, 0.2f, 10.0f),
+                    std::clamp(b.gainDb, -15.0f, 15.0f)
+                );
+            }
         }
-        applyImmediate(params_);
+        return out;
+    }
+
+    void prepare(double sampleRate) noexcept {
+        sampleRate_ = std::max(8000.0, sampleRate);
+        reset();
+        const auto c = prepareCoeffs(params_, sampleRate_);
+        applyPreparedCoeffsImmediate(c);
     }
 
     void reset() noexcept {
-        for (auto& f : filters_) f.reset();
+        for (size_t i = 0; i < 7; ++i) {
+            filterActive_[i].reset();
+            filterTarget_[i].reset();
+            fadePos_[i] = kCrossfadeSamples;
+        }
     }
 
+    // Convenience helper for single-threaded unit tests
     void setParameters(const ParametricEQParams& p) noexcept {
         params_ = p;
-        for (size_t i = 0; i < 7; ++i) {
-            const auto& b = p.bands[i];
-            const float targetGain = (p.enabled && b.enabled) ? b.gainDb : 0.0f;
-            smoothGainDb_[i].setTarget(targetGain);
-            smoothFreq_[i].setTarget(std::clamp(b.freqHz, 18.0f, 20000.0f));
-            smoothQ_[i].setTarget(std::clamp(b.q, 0.2f, 10.0f));
-        }
+        applyPreparedCoeffs(prepareCoeffs(p, sampleRate_));
     }
 
     void applyImmediate(const ParametricEQParams& p) noexcept {
         params_ = p;
+        applyPreparedCoeffsImmediate(prepareCoeffs(p, sampleRate_));
+    }
+
+    // Real-time audio thread safe: zero trig, zero allocation; smooth output crossfade when coefficients change
+    void applyPreparedCoeffs(const ParametricEQCoeffs& c) noexcept {
+        activeCoeffs_.enabled = c.enabled;
         for (size_t i = 0; i < 7; ++i) {
-            const auto& b = p.bands[i];
-            const float g = (p.enabled && b.enabled) ? b.gainDb : 0.0f;
-            smoothGainDb_[i].reset(g);
-            smoothFreq_[i].reset(std::clamp(b.freqHz, 18.0f, 20000.0f));
-            smoothQ_[i].reset(std::clamp(b.q, 0.2f, 10.0f));
-            updateBandCoeffs(i);
+            activeCoeffs_.bandEnabled[i] = c.bandEnabled[i];
+            const BiquadCoeffs& nextC = c.coeffs[i];
+            const BiquadCoeffs& curTarget = filterTarget_[i].coeffs;
+            if (!coeffsNearEqual(nextC, curTarget)) {
+                // If already mid-fade, promote target state to active before starting next smooth ramp
+                if (fadePos_[i] < kCrossfadeSamples) {
+                    filterActive_[i] = filterTarget_[i];
+                }
+                filterTarget_[i] = filterActive_[i];
+                filterTarget_[i].coeffs = nextC;
+                activeCoeffs_.coeffs[i] = nextC;
+                fadePos_[i] = 0;
+            }
         }
     }
 
-    // Zero-allocation block processing; updates POD coefficients only every 32 samples while smoothing
+    void applyPreparedCoeffsImmediate(const ParametricEQCoeffs& c) noexcept {
+        activeCoeffs_ = c;
+        for (size_t i = 0; i < 7; ++i) {
+            filterActive_[i].coeffs = c.coeffs[i];
+            filterTarget_[i].coeffs = c.coeffs[i];
+            fadePos_[i] = kCrossfadeSamples;
+        }
+    }
+
+    // Audio thread processing: purely POD biquad MACs + linear crossfade (zero trig, zero heap ops)
     void process(float* chL, float* chR, int numSamples) noexcept {
-        if (numSamples <= 0 || !params_.enabled) return;
+        if (numSamples <= 0 || !activeCoeffs_.enabled) return;
 
-        int pos = 0;
-        while (pos < numSamples) {
-            const int chunk = std::min(32, numSamples - pos);
+        constexpr float kInvFade = 1.0f / static_cast<float>(kCrossfadeSamples);
+
+        for (int n = 0; n < numSamples; ++n) {
+            float L = chL[n];
+            float R = chR ? chR[n] : L;
+
             for (size_t i = 0; i < 7; ++i) {
-                if (!params_.bands[i].enabled) continue;
-                bool changed = false;
-                for (int k = 0; k < chunk; ++k) {
-                    const float prevG = smoothGainDb_[i].current;
-                    const float prevF = smoothFreq_[i].current;
-                    const float prevQ = smoothQ_[i].current;
-                    smoothGainDb_[i].next();
-                    smoothFreq_[i].next();
-                    smoothQ_[i].next();
-                    if (std::abs(smoothGainDb_[i].current - prevG) > 1e-4f ||
-                        std::abs(smoothFreq_[i].current - prevF) > 1e-3f ||
-                        std::abs(smoothQ_[i].current - prevQ) > 1e-4f) {
-                        changed = true;
-                    }
+                if (!activeCoeffs_.bandEnabled[i] && fadePos_[i] >= kCrossfadeSamples) {
+                    continue;
                 }
-                if (changed) updateBandCoeffs(i);
+
+                if (fadePos_[i] < kCrossfadeSamples) {
+                    float aL = L, aR = R;
+                    float bL = L, bR = R;
+                    filterActive_[i].processSample(aL, aR);
+                    filterTarget_[i].processSample(bL, bR);
+
+                    const float t = static_cast<float>(fadePos_[i]) * kInvFade;
+                    L = aL * (1.0f - t) + bL * t;
+                    R = aR * (1.0f - t) + bR * t;
+
+                    ++fadePos_[i];
+                    if (fadePos_[i] >= kCrossfadeSamples) {
+                        filterActive_[i] = filterTarget_[i];
+                    }
+                } else {
+                    filterActive_[i].processSample(L, R);
+                }
             }
 
-            for (int k = 0; k < chunk; ++k) {
-                float L = chL[pos + k];
-                float R = chR ? chR[pos + k] : L;
-                for (size_t i = 0; i < 7; ++i) {
-                    if (params_.bands[i].enabled) {
-                        filters_[i].processSample(L, R);
-                    }
-                }
-                chL[pos + k] = L;
-                if (chR) chR[pos + k] = R;
-            }
-            pos += chunk;
+            chL[n] = L;
+            if (chR) chR[n] = R;
         }
     }
 
 private:
-    void updateBandCoeffs(size_t idx) noexcept {
-        const auto& b = params_.bands[idx];
-        if (!params_.enabled || !b.enabled) {
-            filters_[idx].coeffs = BiquadCoeffs::makeIdentity();
-            return;
-        }
-        filters_[idx].coeffs = BiquadCoeffs::calculate(
-            b.type,
-            sampleRate_,
-            smoothFreq_[idx].current,
-            smoothQ_[idx].current,
-            smoothGainDb_[idx].current
-        );
+    static bool coeffsNearEqual(const BiquadCoeffs& a, const BiquadCoeffs& b) noexcept {
+        return std::abs(a.b0 - b.b0) < 1e-6f &&
+               std::abs(a.b1 - b.b1) < 1e-6f &&
+               std::abs(a.b2 - b.b2) < 1e-6f &&
+               std::abs(a.a1 - b.a1) < 1e-6f &&
+               std::abs(a.a2 - b.a2) < 1e-6f;
     }
 
     double sampleRate_ = 48000.0;
     ParametricEQParams params_;
-    std::array<StereoBiquad, 7> filters_;
-    std::array<SmoothParam, 7> smoothGainDb_, smoothFreq_, smoothQ_;
+    ParametricEQCoeffs activeCoeffs_;
+    std::array<StereoBiquad, 7> filterActive_{};
+    std::array<StereoBiquad, 7> filterTarget_{};
+    std::array<int, 7> fadePos_{ kCrossfadeSamples, kCrossfadeSamples, kCrossfadeSamples, kCrossfadeSamples,
+                                 kCrossfadeSamples, kCrossfadeSamples, kCrossfadeSamples };
 };
 
 } // namespace ai_master

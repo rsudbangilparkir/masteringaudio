@@ -13,15 +13,36 @@ struct BroadbandCompressorParams {
     float makeupDb = 0.6f;
 };
 
+struct BroadbandCoeffs {
+    bool enabled = true;
+    float thresholdDb = -19.0f;
+    float ratio = 1.8f;
+    float kneeDb = 3.5f;
+    float makeupGain = 1.0f;
+    EnvelopeCoeffs envCoeffs{};
+};
+
 class BroadbandCompressor {
 public:
+    static BroadbandCoeffs prepareCoeffs(const BroadbandCompressorParams& p, double sampleRate) noexcept {
+        return {
+            p.enabled,
+            p.thresholdDb,
+            p.ratio,
+            p.kneeDb,
+            dbToGain(p.makeupDb),
+            EnvelopeCoeffs::calculate(sampleRate, p.attackMs, p.releaseMs)
+        };
+    }
+
     void prepare(double sampleRate) noexcept {
-        sampleRate_ = sampleRate;
+        sampleRate_ = std::max(8000.0, sampleRate);
         env_.reset();
-        smoothMakeup_.prepare(sampleRate, 0.02f);
-        smoothMakeup_.reset(dbToGain(params_.makeupDb));
+        smoothMakeup_.prepare(sampleRate_, 0.02f);
+        const auto c = prepareCoeffs(params_, sampleRate_);
+        applyPreparedCoeffs(c);
+        smoothMakeup_.reset(c.makeupGain);
         lastGrDb_ = 0.0f;
-        setParameters(params_);
     }
 
     void reset() noexcept {
@@ -31,12 +52,17 @@ public:
 
     void setParameters(const BroadbandCompressorParams& p) noexcept {
         params_ = p;
-        env_.prepare(sampleRate_, p.attackMs, p.releaseMs);
-        smoothMakeup_.setTarget(dbToGain(p.makeupDb));
+        applyPreparedCoeffs(prepareCoeffs(p, sampleRate_));
+    }
+
+    void applyPreparedCoeffs(const BroadbandCoeffs& c) noexcept {
+        coeffs_ = c;
+        env_.applyCoeffs(c.envCoeffs);
+        smoothMakeup_.setTarget(c.makeupGain);
     }
 
     void process(float* chL, float* chR, int numSamples) noexcept {
-        if (numSamples <= 0 || !params_.enabled) {
+        if (numSamples <= 0 || !coeffs_.enabled) {
             lastGrDb_ = 0.0f;
             return;
         }
@@ -47,7 +73,7 @@ public:
             const float R = chR ? chR[i] : L;
             const float det = env_.process(L, R);
             const float grDb = computeSoftKneeGainReductionDb(
-                gainToDb(det), params_.thresholdDb, params_.ratio, params_.kneeDb);
+                gainToDb(det), coeffs_.thresholdDb, coeffs_.ratio, coeffs_.kneeDb);
             if (grDb < minGr) minGr = grDb;
 
             const float g = dbToGain(grDb) * smoothMakeup_.next();
@@ -62,6 +88,7 @@ public:
 private:
     double sampleRate_ = 48000.0;
     BroadbandCompressorParams params_;
+    BroadbandCoeffs coeffs_;
     StereoEnvelope env_;
     SmoothParam smoothMakeup_;
     float lastGrDb_ = 0.0f;

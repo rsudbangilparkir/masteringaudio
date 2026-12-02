@@ -11,11 +11,12 @@ AI Mastering Studio is a hybrid browser mastering + continuous live broadcast DS
   - `src/tests/mastering.test.ts` — Automated TypeScript DSP/AI test suite
 - `Native/` — Native JUCE 8 / C++20 VST3 & Standalone plugin source tree
   - `Native/CMakeLists.txt` — Builds `AIMasteringStudio` (VST3 + Standalone), `AIMasterDspTests`, and `AIMasterStabilityTest`
-  - `Native/Source/DSP/` — Zero-allocation POD DSP modules + `MasteringChain.h`
+  - `Native/Source/DSP/` — Zero-allocation POD DSP modules + off-audio-thread `PreparedChainSnapshot` builder (`MasteringChain.h`)
   - `Native/Source/Analysis/` — ITU-R BS.1770-4 `LoudnessMeter.h` & lock-free `RealtimeAnalyzer.h`
   - `Native/Source/AI/` — `AIBackend.h`, `RuleBasedBaselineEngine.h`, `OnnxRuntimeEngine.h`, `AdaptiveBroadcastController.h`
-  - `Native/Source/PluginProcessor.{h,cpp}` & `PluginEditor.{h,cpp}` — Real-time safe JUCE AudioProcessor + Broadcast/Mastering GUI + Standalone Audio I/O selector
-  - `Native/Tests/` — `DspUnitTests.cpp` and `LongDurationStabilityTest.cpp`
+  - `Native/Source/PluginProcessor.{h,cpp}` & `PluginEditor.{h,cpp}` — Wait-free triple-buffered JUCE AudioProcessor + AsyncUpdater latency reporting + Standalone Audio I/O selector
+  - `Native/Tests/` — `DspUnitTests.cpp` and `LongDurationStabilityTest.cpp` (accelerated + `--wall-clock` real-time mode)
+- `.github/workflows/windows-build.yml` — Automated Windows 11 x64 VS 2022 CI workflow building VST3, Standalone, and native test executables
 
 ## Running Browser App & Automated Tests
 
@@ -30,7 +31,9 @@ npx tsx src/tests/mastering.test.ts
 
 ```bash
 g++ -std=c++20 -O2 -Wall -Wextra -pthread -INative/Source Native/Tests/DspUnitTests.cpp -o DspUnitTests && ./DspUnitTests
-g++ -std=c++20 -O2 -Wall -Wextra -pthread -INative/Source Native/Tests/LongDurationStabilityTest.cpp -o LongDurationStabilityTest && ./LongDurationStabilityTest
+g++ -std=c++20 -O2 -Wall -Wextra -pthread -INative/Source Native/Tests/LongDurationStabilityTest.cpp -o LongDurationStabilityTest
+./LongDurationStabilityTest --wall-clock --seconds 5    # Real-time wall-clock pacing check
+./LongDurationStabilityTest                             # Accelerated 2-hour sample stream soak
 ```
 
-For Windows 11 VST3 & Standalone compilation instructions with CMake + Visual Studio 2022, see [`BUILD_WINDOWS.md`](./BUILD_WINDOWS.md).
+For Windows 11 VST3 & Standalone compilation, CI artifacts, hardware host testing, and the 2-hour wall-clock protocol, see [`BUILD_WINDOWS.md`](./BUILD_WINDOWS.md).

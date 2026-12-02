@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(BUILD_JUCE_PLUGIN "Build VST3 and Standalone JUCE plugin targets" ON)
 option(ENABLE_ONNXRUNTIME "Enable ONNX Runtime C++ inference backend" OFF)
+option(COPY_VST3_AFTER_BUILD "Copy built VST3 to system Common Files folder (requires elevated privileges on Windows)" OFF)
 set(JUCE_DIR "" CACHE PATH "Optional path to local JUCE 8 source tree (if empty, uses FetchContent)")
 set(ONNXRUNTIME_DIR "" CACHE PATH "Path to ONNX Runtime C++ SDK root (containing include/ and lib/)")
 
@@ -59,7 +60,7 @@ if(BUILD_JUCE_PLUGIN)
         NEEDS_MIDI_OUTPUT FALSE
         IS_MIDI_EFFECT FALSE
         EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-        COPY_PLUGIN_AFTER_BUILD TRUE
+        COPY_PLUGIN_AFTER_BUILD ${COPY_VST3_AFTER_BUILD}
         VST3_CATEGORIES "Fx" "Mastering" "Dynamics"
     )
 

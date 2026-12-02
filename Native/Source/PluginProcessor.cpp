@@ -1,5 +1,23 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <chrono>
+
+const std::vector<juce::String>& AIMasteringAudioProcessor::getAllParameterIds() {
+    static const std::vector<juce::String> ids = {
+        "globalBypass", "emergencyLimiter", "inputGainDb", "outputGainDb",
+        "aiAdaptive", "broadcastPreset",
+        "eqEnabled", "eqGain0", "eqGain1", "eqGain2", "eqGain3", "eqGain4", "eqGain5", "eqGain6",
+        "dynEqEnabled", "dynEqLowRange", "dynEqHighRange",
+        "mbEnabled", "mbLowThresh", "mbMidThresh", "mbHighThresh",
+        "bbEnabled", "bbThresh", "bbRatio",
+        "glueEnabled", "glueThresh", "glueMix",
+        "exciterEnabled", "exciterDrive", "exciterMix",
+        "imagerEnabled", "stereoWidth", "monoMakerHz",
+        "clipperEnabled", "clipperDrive",
+        "limiterEnabled", "limiterCeiling", "limiterDrive", "limiterLookaheadMs"
+    };
+    return ids;
+}
 
 AIMasteringAudioProcessor::AIMasteringAudioProcessor()
     : AudioProcessor(BusesProperties()
@@ -52,12 +70,37 @@ AIMasteringAudioProcessor::AIMasteringAudioProcessor()
     pLimiterDrive_     = apvts_.getRawParameterValue("limiterDrive");
     pLimiterLookahead_ = apvts_.getRawParameterValue("limiterLookaheadMs");
 
-    aiController_.reset(readUserSettingsSnapshot());
+    for (const auto& id : getAllParameterIds()) {
+        apvts_.addParameterListener(id, this);
+    }
+
+    const auto initUser = readUserSettingsSnapshot();
+    const auto initSnap = ai_master::MasteringChain::prepareSnapshot(initUser, 48000.0, ++snapshotSeq_);
+    chainTripleBuffer_.reset(initSnap);
+    meterTripleBuffer_.reset(ai_master::ChainMeterSnapshot{});
+
+    aiController_.reset(initUser);
     startThread(juce::Thread::Priority::low);
 }
 
 AIMasteringAudioProcessor::~AIMasteringAudioProcessor() {
+    cancelPendingUpdate();
+    for (const auto& id : getAllParameterIds()) {
+        apvts_.removeParameterListener(id, this);
+    }
     stopThread(1500);
+}
+
+void AIMasteringAudioProcessor::parameterChanged(const juce::String&, float) {
+    userParamsDirty_.store(true, std::memory_order_release);
+    notify();
+}
+
+void AIMasteringAudioProcessor::handleAsyncUpdate() {
+    const int lat = pendingHostLatency_.load(std::memory_order_acquire);
+    if (lat != getLatencySamples()) {
+        setLatencySamples(lat);
+    }
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout AIMasteringAudioProcessor::createParameterLayout() {
@@ -124,12 +167,19 @@ void AIMasteringAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
     outputAnalyzer_.prepare(sampleRate);
 
     const auto s = readUserSettingsSnapshot();
-    dspChain_.setParameters(s);
-    aiController_.reset(s);
+    const auto snap = ai_master::MasteringChain::prepareSnapshot(s, sampleRate, ++snapshotSeq_);
+    dspChain_.applyPreparedSnapshotImmediate(snap);
+    chainTripleBuffer_.write(snap);
+    meterTripleBuffer_.reset(ai_master::ChainMeterSnapshot{});
 
-    const int lat = dspChain_.getLatencySamples();
-    lastLatencySamples_.store(lat, std::memory_order_release);
-    setLatencySamples(lat);
+    aiController_.reset(s);
+    lastWorkerAiVer_ = aiController_.getSettingsVersion();
+    userParamsDirty_.store(true, std::memory_order_release);
+
+    lastPublishedLatency_ = snap.expectedLatencySamples;
+    pendingHostLatency_.store(snap.expectedLatencySamples, std::memory_order_release);
+    setLatencySamples(snap.expectedLatencySamples);
+    notify();
 }
 
 void AIMasteringAudioProcessor::releaseResources() {
@@ -195,7 +245,11 @@ ai_master::MasteringChainSettings AIMasteringAudioProcessor::readUserSettingsSna
 }
 
 // ============================================================================
-// REAL-TIME AUDIO CALLBACK: Zero heap allocations, zero locks, zero I/O, zero blocking AI
+// REAL-TIME AUDIO CALLBACK:
+// - Zero heap allocations
+// - Zero mutex locks
+// - Zero biquad/trig/exp/pow coefficient recomputation
+// - Zero blocking AI or file I/O
 // ============================================================================
 void AIMasteringAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
     juce::ScopedNoDenormals noDenormals;
@@ -207,34 +261,16 @@ void AIMasteringAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
     float* chL = buffer.getWritePointer(0);
     float* chR = (numChannels > 1) ? buffer.getWritePointer(1) : nullptr;
 
-    // 1. Push input samples to lock-free input analyzer FIFO
+    // 1. Push input samples to wait-free input analyzer FIFO
     inputAnalyzer_.pushFromAudioThread(chL, chR, numSamples);
 
-    // 2. Read user parameters via pre-bound atomics & merge AI adaptive overrides lock-free
-    ai_master::MasteringChainSettings active = readUserSettingsSnapshot();
-    const bool aiEnabled = pAiAdaptive_->load(std::memory_order_relaxed) >= 0.5f;
-    if (aiEnabled) {
-        const uint64_t ver = aiController_.getSettingsVersion();
-        if (ver > 0) {
-            const auto aiSettings = aiController_.getPublishedSettings();
-            // Respect user's explicit bypass/emergency flags while applying AI DSP adjustments
-            active.eq.bands = aiSettings.eq.bands;
-            active.dynamicEq = aiSettings.dynamicEq;
-            active.multiband = aiSettings.multiband;
-            active.broadband = aiSettings.broadband;
-            active.glue = aiSettings.glue;
-            active.exciter = aiSettings.exciter;
-            active.imager.stereoWidth = aiSettings.imager.stereoWidth;
-            active.imager.monoMakerHz = aiSettings.imager.monoMakerHz;
-            active.limiter.driveDb = aiSettings.limiter.driveDb;
-            active.outputGainDb = aiSettings.outputGainDb;
-            lastAppliedAiVersion_ = ver;
-        }
+    // 2. Consume latest precomputed DSP coefficient snapshot wait-free (if updated by control thread)
+    ai_master::PreparedChainSnapshot latestSnap;
+    if (chainTripleBuffer_.tryReadLatest(latestSnap)) {
+        dspChain_.applyPreparedSnapshot(latestSnap);
     }
 
-    dspChain_.setParameters(active);
-
-    // 3. Process entire 11-stage DSP mastering pipeline in-place (zero allocation)
+    // 3. Process entire 11-stage DSP mastering pipeline in-place (zero allocation, zero trig/exp)
     dspChain_.process(chL, chR, numSamples);
 
     // Clear any extra auxiliary channels beyond stereo
@@ -242,66 +278,101 @@ void AIMasteringAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
         buffer.clear(ch, 0, numSamples);
     }
 
-    // 4. Push processed audio to lock-free output analyzer FIFO
+    // 4. Push processed audio to wait-free output analyzer FIFO
     outputAnalyzer_.pushFromAudioThread(chL, chR, numSamples);
 
-    // 5. Publish DSP GR meters lock-free to GUI
-    const int cur = meterIdx_.load(std::memory_order_relaxed);
-    const int next = 1 - cur;
-    meterBuffers_[next] = dspChain_.getMeters();
-    meterIdx_.store(next, std::memory_order_release);
+    // 5. Publish DSP GR meters wait-free to GUI
+    meterTripleBuffer_.write(dspChain_.getMeters());
 }
 
-// Dedicated low-priority background thread for FFT, BS.1770 LUFS, and AI Adaptive Engine
+// Dedicated low-priority background thread for:
+// - FFT & ITU-R BS.1770 LUFS analysis
+// - AI Adaptive evaluation
+// - Precomputing all DSP biquad/envelope/LUT coefficients & publishing immutable PreparedChainSnapshot
 void AIMasteringAudioProcessor::run() {
+    auto lastAiStep = std::chrono::steady_clock::now();
+
     while (!threadShouldExit()) {
         inputAnalyzer_.processPendingAnalysis();
         const bool hadOutput = outputAnalyzer_.processPendingAnalysis();
 
         const bool aiOn = pAiAdaptive_->load(std::memory_order_relaxed) >= 0.5f;
-        const int presetIdx = static_cast<int>(std::lround(pBroadcastPreset_->load(std::memory_order_relaxed)));
+        const int presetIdx = std::clamp(
+            static_cast<int>(std::lround(pBroadcastPreset_->load(std::memory_order_relaxed))), 0, 5);
 
         aiController_.setEnabled(aiOn);
         aiController_.setTargetConfig(ai_master::getBroadcastTargetForPreset(
-            static_cast<ai_master::BroadcastModePreset>(std::clamp(presetIdx, 0, 5))));
+            static_cast<ai_master::BroadcastModePreset>(presetIdx)));
 
-        if (hadOutput) {
-            const auto outSnap = outputAnalyzer_.getLatestSnapshot();
-            const auto userBase = readUserSettingsSnapshot();
-            aiController_.step(outSnap, userBase);
+        const auto userBase = readUserSettingsSnapshot();
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastAiStep).count();
 
-            const juce::ScopedLock sl(aiUiLock_);
-            cachedAiStatus_ = aiController_.getStatus();
-        } else {
-            const juce::ScopedLock sl(aiUiLock_);
-            cachedAiStatus_ = aiController_.getStatus();
+        if ((hadOutput && elapsedMs >= 75) || elapsedMs >= 150) {
+            aiController_.step(outputAnalyzer_.getWorkingSnapshot(), userBase);
+            lastAiStep = now;
         }
 
-        // Update latency if lookahead changed significantly (outside audio callback)
-        const int desiredLat = dspChain_.getLatencySamples();
-        if (desiredLat != lastLatencySamples_.load(std::memory_order_relaxed)) {
-            lastLatencySamples_.store(desiredLat, std::memory_order_release);
-            setLatencySamples(desiredLat);
+        const bool dirty = userParamsDirty_.exchange(false, std::memory_order_acq_rel);
+        const uint64_t aiVer = aiController_.getSettingsVersion();
+        const bool aiToggled = (aiOn != lastWorkerAiEnabled_);
+        const bool presetChanged = (presetIdx != lastWorkerPresetIdx_);
+
+        if (dirty || aiToggled || presetChanged || (aiOn && aiVer != lastWorkerAiVer_)) {
+            ai_master::MasteringChainSettings active = userBase;
+            if (aiOn && aiVer > 0) {
+                const auto& aiSettings = aiController_.getWorkingSettings();
+                active.eq.bands = aiSettings.eq.bands;
+                active.dynamicEq.lowMid.rangeDb = aiSettings.dynamicEq.lowMid.rangeDb;
+                active.dynamicEq.highMid.rangeDb = aiSettings.dynamicEq.highMid.rangeDb;
+                active.multiband.low.thresholdDb = aiSettings.multiband.low.thresholdDb;
+                active.multiband.low.ratio = aiSettings.multiband.low.ratio;
+                active.multiband.high.thresholdDb = aiSettings.multiband.high.thresholdDb;
+                active.broadband.thresholdDb = aiSettings.broadband.thresholdDb;
+                active.broadband.ratio = aiSettings.broadband.ratio;
+                active.glue.thresholdDb = aiSettings.glue.thresholdDb;
+                active.glue.ratio = aiSettings.glue.ratio;
+                active.exciter.drive = aiSettings.exciter.drive;
+                active.exciter.mix = aiSettings.exciter.mix;
+                active.imager.stereoWidth = aiSettings.imager.stereoWidth;
+                active.imager.monoMakerHz = aiSettings.imager.monoMakerHz;
+                active.limiter.driveDb = aiSettings.limiter.driveDb;
+                active.outputGainDb = aiSettings.outputGainDb;
+            }
+
+            const double sr = currentSampleRate_.load(std::memory_order_acquire);
+            const auto snap = ai_master::MasteringChain::prepareSnapshot(active, sr, ++snapshotSeq_);
+            chainTripleBuffer_.write(snap);
+
+            lastWorkerAiVer_ = aiVer;
+            lastWorkerAiEnabled_ = aiOn;
+            lastWorkerPresetIdx_ = presetIdx;
+
+            if (snap.expectedLatencySamples != lastPublishedLatency_) {
+                lastPublishedLatency_ = snap.expectedLatencySamples;
+                pendingHostLatency_.store(snap.expectedLatencySamples, std::memory_order_release);
+                triggerAsyncUpdate(); // Message thread applies setLatencySamples()
+            }
         }
 
-        wait(90);
+        wait(15);
     }
 }
 
 ai_master::ChainMeterSnapshot AIMasteringAudioProcessor::getChainMeters() const noexcept {
-    return meterBuffers_[meterIdx_.load(std::memory_order_acquire)];
+    return meterTripleBuffer_.read();
 }
 
 ai_master::AdaptiveControllerStatus AIMasteringAudioProcessor::getAiStatus() const noexcept {
-    const juce::ScopedLock sl(aiUiLock_);
-    return cachedAiStatus_;
+    return aiController_.getStatus();
 }
 
 bool AIMasteringAudioProcessor::loadOnnxModelFile(const juce::File& file) {
-    const bool ok = aiController_.loadOnnxModel(file.getFullPathName().toStdString());
-    const juce::ScopedLock sl(aiUiLock_);
-    cachedAiStatus_ = aiController_.getStatus();
-    return ok;
+    return aiController_.loadOnnxModel(file.getFullPathName().toStdString());
+}
+
+void AIMasteringAudioProcessor::unloadOnnxModel() {
+    aiController_.unloadOnnxModel();
 }
 
 void AIMasteringAudioProcessor::applyBroadcastPreset(int presetIndex) {
@@ -345,6 +416,8 @@ void AIMasteringAudioProcessor::setStateInformation(const void* data, int sizeIn
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState && xmlState->hasTagName(apvts_.state.getType())) {
         apvts_.replaceState(juce::ValueTree::fromXml(*xmlState));
+        userParamsDirty_.store(true, std::memory_order_release);
+        notify();
     }
 }
 

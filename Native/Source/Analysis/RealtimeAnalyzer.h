@@ -234,25 +234,24 @@ public:
         fifo_.reset();
         loudness_.prepare(sampleRate_);
         spectrum_.prepare(sampleRate_);
-        snapshots_[0] = AnalysisSnapshot{};
-        snapshots_[1] = AnalysisSnapshot{};
-        activeIdx_.store(0, std::memory_order_release);
+        working_ = AnalysisSnapshot{};
+        guiTripleBuffer_.reset(AnalysisSnapshot{});
     }
 
     void reset() noexcept {
         fifo_.reset();
         loudness_.reset();
         spectrum_.reset();
-        snapshots_[0] = AnalysisSnapshot{};
-        snapshots_[1] = AnalysisSnapshot{};
+        working_ = AnalysisSnapshot{};
+        guiTripleBuffer_.reset(AnalysisSnapshot{});
     }
 
-    // Real-time audio thread entry point: lock-free, allocation-free, fast copy.
+    // Real-time audio thread entry point: wait-free, allocation-free, fast copy.
     void pushFromAudioThread(const float* chL, const float* chR, int numSamples) noexcept {
         fifo_.push(chL, chR, numSamples);
     }
 
-    // Drains lock-free FIFO on background analysis thread (or test harness) and publishes new snapshot.
+    // Drains lock-free FIFO on background worker thread and publishes new snapshot to GUI triple buffer.
     bool processPendingAnalysis() noexcept {
         bool processedAny = false;
         while (fifo_.available() > 0) {
@@ -274,18 +273,19 @@ public:
         }
 
         if (processedAny) {
-            const int cur = activeIdx_.load(std::memory_order_relaxed);
-            const int next = 1 - cur;
-            snapshots_[next] = working_;
-            activeIdx_.store(next, std::memory_order_release);
+            guiTripleBuffer_.write(working_);
         }
         return processedAny;
     }
 
-    // Lock-free reader for AI thread & GUI timer
+    // Background worker thread only (same thread that runs processPendingAnalysis)
+    const AnalysisSnapshot& getWorkingSnapshot() const noexcept {
+        return working_;
+    }
+
+    // Single GUI reader (wait-free triple buffer swap)
     AnalysisSnapshot getLatestSnapshot() const noexcept {
-        const int idx = activeIdx_.load(std::memory_order_acquire);
-        return snapshots_[idx];
+        return guiTripleBuffer_.read();
     }
 
 private:
@@ -297,8 +297,7 @@ private:
     std::array<float, 1024> scratchL_{};
     std::array<float, 1024> scratchR_{};
     AnalysisSnapshot working_{};
-    std::array<AnalysisSnapshot, 2> snapshots_{};
-    std::atomic<int> activeIdx_{ 0 };
+    mutable WaitFreeTripleBuffer<AnalysisSnapshot> guiTripleBuffer_;
 };
 
 } // namespace ai_master

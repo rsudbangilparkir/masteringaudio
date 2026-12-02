@@ -13,17 +13,38 @@ struct GlueCompressorParams {
     float mix = 0.85f; // 0..1 parallel wet/dry
 };
 
+struct GlueCoeffs {
+    bool enabled = true;
+    float thresholdDb = -16.0f;
+    float ratio = 2.0f;
+    float makeupGain = 1.0f;
+    float mix = 0.85f;
+    EnvelopeCoeffs envCoeffs{};
+};
+
 class GlueCompressor {
 public:
+    static GlueCoeffs prepareCoeffs(const GlueCompressorParams& p, double sampleRate) noexcept {
+        return {
+            p.enabled,
+            p.thresholdDb,
+            p.ratio,
+            dbToGain(p.makeupDb),
+            std::clamp(p.mix, 0.0f, 1.0f),
+            EnvelopeCoeffs::calculate(sampleRate, p.attackMs, p.releaseMs)
+        };
+    }
+
     void prepare(double sampleRate) noexcept {
-        sampleRate_ = sampleRate;
+        sampleRate_ = std::max(8000.0, sampleRate);
         env_.reset();
-        smoothMakeup_.prepare(sampleRate, 0.02f);
-        smoothMix_.prepare(sampleRate, 0.02f);
-        smoothMakeup_.reset(dbToGain(params_.makeupDb));
-        smoothMix_.reset(std::clamp(params_.mix, 0.0f, 1.0f));
+        smoothMakeup_.prepare(sampleRate_, 0.02f);
+        smoothMix_.prepare(sampleRate_, 0.02f);
+        const auto c = prepareCoeffs(params_, sampleRate_);
+        applyPreparedCoeffs(c);
+        smoothMakeup_.reset(c.makeupGain);
+        smoothMix_.reset(c.mix);
         lastGrDb_ = 0.0f;
-        setParameters(params_);
     }
 
     void reset() noexcept {
@@ -33,13 +54,18 @@ public:
 
     void setParameters(const GlueCompressorParams& p) noexcept {
         params_ = p;
-        env_.prepare(sampleRate_, p.attackMs, p.releaseMs);
-        smoothMakeup_.setTarget(dbToGain(p.makeupDb));
-        smoothMix_.setTarget(std::clamp(p.mix, 0.0f, 1.0f));
+        applyPreparedCoeffs(prepareCoeffs(p, sampleRate_));
+    }
+
+    void applyPreparedCoeffs(const GlueCoeffs& c) noexcept {
+        coeffs_ = c;
+        env_.applyCoeffs(c.envCoeffs);
+        smoothMakeup_.setTarget(c.makeupGain);
+        smoothMix_.setTarget(c.mix);
     }
 
     void process(float* chL, float* chR, int numSamples) noexcept {
-        if (numSamples <= 0 || !params_.enabled) {
+        if (numSamples <= 0 || !coeffs_.enabled) {
             lastGrDb_ = 0.0f;
             return;
         }
@@ -51,7 +77,7 @@ public:
 
             const float det = env_.process(dryL, dryR);
             const float grDb = computeSoftKneeGainReductionDb(
-                gainToDb(det), params_.thresholdDb, params_.ratio, 4.0f);
+                gainToDb(det), coeffs_.thresholdDb, coeffs_.ratio, 4.0f);
             if (grDb < minGr) minGr = grDb;
 
             const float compGain = dbToGain(grDb) * smoothMakeup_.next();
@@ -70,6 +96,7 @@ public:
 private:
     double sampleRate_ = 48000.0;
     GlueCompressorParams params_;
+    GlueCoeffs coeffs_;
     StereoEnvelope env_;
     SmoothParam smoothMakeup_;
     SmoothParam smoothMix_;

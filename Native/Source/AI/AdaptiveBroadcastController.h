@@ -3,10 +3,10 @@
 #include "RuleBasedBaselineEngine.h"
 #include "OnnxRuntimeEngine.h"
 #include <atomic>
-#include <string>
 
 namespace ai_master {
 
+// Fixed-size POD status struct (no heap std::string inside wait-free triple buffer)
 struct AdaptiveControllerStatus {
     bool enabled = true;
     bool silenceGated = false;
@@ -14,33 +14,45 @@ struct AdaptiveControllerStatus {
     bool neuralModelLoaded = false;
     float confidence = 0.0f;
     uint64_t cycleCount = 0;
-    std::string backendName = "Rule-Based Adaptive Baseline";
-    std::string lastDecision = "Idle";
+    FixedText<64> backendName;
+    FixedText<192> lastDecision;
+
+    AdaptiveControllerStatus() noexcept {
+        backendName.set("Rule-Based Adaptive Baseline");
+        lastDecision.set("Idle");
+    }
 };
 
-// Runs strictly OFF the audio thread (called from a dedicated low-priority JUCE/background thread or test loop).
-// Never blocks audio processing; publishes updated MasteringChainSettings via double-buffered atomic index.
+// Runs strictly OFF the audio thread (called from background worker thread).
+// Thread-safety & ownership contract:
+//  - Background AI writer updates activeSettings_ and publishes POD copies via:
+//      1) settingsTripleBuffer_ -> single consumer (Control/Audio prep)
+//      2) statusTripleBuffer_   -> single consumer (GUI thread)
+//  - Neither reader can ever collide with the writer or each other.
+//  - OnnxRuntimeEngine uses sessionMutex_ to protect load/unload vs infer strictly off-audio-thread.
 class AdaptiveBroadcastController {
 public:
     void reset(const MasteringChainSettings& baseline) noexcept {
         baselineSettings_ = baseline;
         activeSettings_ = baseline;
-        published_[0] = baseline;
-        published_[1] = baseline;
-        publishedIdx_.store(0, std::memory_order_release);
+        settingsTripleBuffer_.reset(baseline);
         settingsVersion_.fetch_add(1, std::memory_order_release);
-        status_ = AdaptiveControllerStatus{};
-        status_.enabled = enabled_;
-        status_.fallbackActive = !onnxEngine_.isNeuralModelLoaded();
-        status_.neuralModelLoaded = onnxEngine_.isNeuralModelLoaded();
+
+        workingStatus_ = AdaptiveControllerStatus{};
+        workingStatus_.enabled = enabled_.load(std::memory_order_acquire);
+        workingStatus_.neuralModelLoaded = onnxEngine_.isNeuralModelLoaded();
+        workingStatus_.fallbackActive = !workingStatus_.neuralModelLoaded;
+        workingStatus_.backendName.set(onnxEngine_.name());
+        workingStatus_.lastDecision.set("Initialized");
+        statusTripleBuffer_.reset(workingStatus_);
     }
 
     void setEnabled(bool enabled) noexcept {
-        enabled_ = enabled;
-        status_.enabled = enabled;
+        enabled_.store(enabled, std::memory_order_release);
+        workingStatus_.enabled = enabled;
     }
 
-    bool isEnabled() const noexcept { return enabled_; }
+    bool isEnabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
 
     void setTargetConfig(const BroadcastTargetConfig& cfg) noexcept {
         target_ = cfg;
@@ -55,61 +67,73 @@ public:
 
     bool loadOnnxModel(const std::string& path) noexcept {
         const bool ok = onnxEngine_.loadModel(path);
-        status_.neuralModelLoaded = ok;
-        status_.fallbackActive = !ok;
-        status_.backendName = onnxEngine_.name();
+        workingStatus_.neuralModelLoaded = ok;
+        workingStatus_.fallbackActive = !ok;
+        workingStatus_.backendName.set(onnxEngine_.name());
+        workingStatus_.lastDecision.set(ok ? "ONNX neural model active" : onnxEngine_.getLastStatus().c_str());
+        statusTripleBuffer_.write(workingStatus_);
         return ok;
     }
 
+    void unloadOnnxModel() noexcept {
+        onnxEngine_.unloadModel();
+        workingStatus_.neuralModelLoaded = false;
+        workingStatus_.fallbackActive = true;
+        workingStatus_.backendName.set(onnxEngine_.name());
+        workingStatus_.lastDecision.set("ONNX unloaded; using Rule-Based Baseline");
+        statusTripleBuffer_.write(workingStatus_);
+    }
+
     // Background thread evaluation step: evaluates telemetry, applies hysteresis & smooth convergence,
-    // guards against silence or NaN/Inf telemetry, and publishes lock-free snapshot.
+    // guards against silence or NaN/Inf telemetry, and publishes lock-free triple-buffered snapshots.
     void step(const AnalysisSnapshot& snap, const MasteringChainSettings& userBaseline) noexcept {
         baselineSettings_ = userBaseline;
-        status_.enabled = enabled_;
+        const bool isEn = enabled_.load(std::memory_order_acquire);
+        workingStatus_.enabled = isEn;
 
-        if (!enabled_) {
-            status_.lastDecision = "AI Adaptive paused (manual control)";
+        if (!isEn) {
+            workingStatus_.lastDecision.set("AI Adaptive paused (manual control)");
+            statusTripleBuffer_.write(workingStatus_);
             return;
         }
 
-        // Guard 1: invalid / uninitialized telemetry
         if (!snap.valid || !std::isfinite(snap.loudness.shortTermLufs) ||
             !std::isfinite(snap.loudness.truePeakDb) || !std::isfinite(snap.loudness.rmsDb)) {
-            status_.lastDecision = "Invalid telemetry; holding last valid parameters";
+            workingStatus_.lastDecision.set("Invalid telemetry; holding last valid parameters");
+            statusTripleBuffer_.write(workingStatus_);
             return;
         }
 
-        // Guard 2: Silence gate (-54 LUFS & -56 dBFS RMS) -> do not pump compressors or gain during silence
         if (snap.loudness.shortTermLufs < -54.0f && snap.loudness.rmsDb < -56.0f) {
-            status_.silenceGated = true;
-            status_.lastDecision = "Silence gated (<-54 LUFS); holding current settings";
+            workingStatus_.silenceGated = true;
+            workingStatus_.lastDecision.set("Silence gated (<-54 LUFS); holding current settings");
+            statusTripleBuffer_.write(workingStatus_);
             return;
         }
-        status_.silenceGated = false;
+        workingStatus_.silenceGated = false;
 
-        // Run active AI backend (ONNX if loaded & valid, otherwise automatic Rule-Based fallback)
         AIInferenceResult result = onnxEngine_.isNeuralModelLoaded()
             ? onnxEngine_.infer(snap, target_, userBaseline)
             : baselineEngine_.infer(snap, target_, userBaseline);
 
         if (!result.success) {
-            status_.fallbackActive = true;
-            status_.lastDecision = "Inference fallback: holding last valid DSP state";
+            workingStatus_.fallbackActive = true;
+            workingStatus_.lastDecision.set("Inference fallback: holding last valid DSP state");
+            statusTripleBuffer_.write(workingStatus_);
             return;
         }
 
-        status_.fallbackActive = result.usedFallback || !onnxEngine_.isNeuralModelLoaded();
-        status_.neuralModelLoaded = onnxEngine_.isNeuralModelLoaded();
-        status_.backendName = result.backendName;
-        status_.confidence = result.confidence;
+        workingStatus_.neuralModelLoaded = onnxEngine_.isNeuralModelLoaded();
+        workingStatus_.fallbackActive = result.usedFallback || !workingStatus_.neuralModelLoaded;
+        workingStatus_.backendName.set(result.backendName.c_str());
+        workingStatus_.confidence = result.confidence;
 
-        // Confidence hysteresis: ignore weak changes
         if (result.confidence < 0.35f) {
-            status_.lastDecision = "Low confidence; holding";
+            workingStatus_.lastDecision.set("Low confidence; holding");
+            statusTripleBuffer_.write(workingStatus_);
             return;
         }
 
-        // Gradual max-delta bounded convergence toward suggested settings
         const float rate = std::clamp(target_.adaptationSpeed, 0.05f, 0.65f);
         auto approach = [rate](float cur, float tgt, float maxStep) noexcept -> float {
             const float delta = std::clamp((tgt - cur) * rate, -maxStep, maxStep);
@@ -151,31 +175,35 @@ public:
             cur.outputGainDb = approach(cur.outputGainDb, sug.outputGainDb, 0.35f);
         }
 
-        // Publish updated chain settings lock-free
-        const int curIdx = publishedIdx_.load(std::memory_order_relaxed);
-        const int nextIdx = 1 - curIdx;
-        published_[nextIdx] = cur;
-        publishedIdx_.store(nextIdx, std::memory_order_release);
+        settingsTripleBuffer_.write(cur);
         settingsVersion_.fetch_add(1, std::memory_order_release);
 
-        ++status_.cycleCount;
-        status_.lastDecision = result.issueSummary;
+        ++workingStatus_.cycleCount;
+        workingStatus_.lastDecision.set(result.issueSummary.c_str());
+        statusTripleBuffer_.write(workingStatus_);
     }
 
-    // Lock-free reader on the audio thread
     uint64_t getSettingsVersion() const noexcept {
         return settingsVersion_.load(std::memory_order_acquire);
     }
 
+    // Single consumer read for settings (Wait-free triple buffer)
     MasteringChainSettings getPublishedSettings() const noexcept {
-        const int idx = publishedIdx_.load(std::memory_order_acquire);
-        return published_[idx];
+        return settingsTripleBuffer_.read();
     }
 
-    const AdaptiveControllerStatus& getStatus() const noexcept { return status_; }
+    // Direct worker-thread access when the control loop runs on the same thread as step()
+    const MasteringChainSettings& getWorkingSettings() const noexcept {
+        return activeSettings_;
+    }
+
+    // Single GUI reader for status (Wait-free triple buffer)
+    AdaptiveControllerStatus getStatus() const noexcept {
+        return statusTripleBuffer_.read();
+    }
 
 private:
-    bool enabled_ = true;
+    std::atomic<bool> enabled_{ true };
     bool lockEq_ = false;
     bool lockDynamics_ = false;
     bool lockImager_ = false;
@@ -185,13 +213,13 @@ private:
     MasteringChainSettings baselineSettings_;
     MasteringChainSettings activeSettings_;
 
-    MasteringChainSettings published_[2]{};
-    std::atomic<int> publishedIdx_{ 0 };
+    mutable WaitFreeTripleBuffer<MasteringChainSettings> settingsTripleBuffer_;
+    mutable WaitFreeTripleBuffer<AdaptiveControllerStatus> statusTripleBuffer_;
     std::atomic<uint64_t> settingsVersion_{ 0 };
 
     RuleBasedBaselineEngine baselineEngine_;
     OnnxRuntimeEngine onnxEngine_;
-    AdaptiveControllerStatus status_;
+    AdaptiveControllerStatus workingStatus_;
 };
 
 } // namespace ai_master

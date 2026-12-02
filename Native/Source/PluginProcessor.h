@@ -6,9 +6,12 @@
 #include "Analysis/RealtimeAnalyzer.h"
 #include "AI/AdaptiveBroadcastController.h"
 #include <atomic>
+#include <vector>
 
 class AIMasteringAudioProcessor : public juce::AudioProcessor,
-                                  private juce::Thread {
+                                  private juce::Thread,
+                                  private juce::AudioProcessorValueTreeState::Listener,
+                                  private juce::AsyncUpdater {
 public:
     AIMasteringAudioProcessor();
     ~AIMasteringAudioProcessor() override;
@@ -39,7 +42,7 @@ public:
 
     juce::AudioProcessorValueTreeState& getApvts() noexcept { return apvts_; }
 
-    // Non-blocking UI telemetry & AI inspection
+    // Wait-free UI telemetry & AI inspection
     ai_master::AnalysisSnapshot getInputAnalysisSnapshot() const noexcept { return inputAnalyzer_.getLatestSnapshot(); }
     ai_master::AnalysisSnapshot getOutputAnalysisSnapshot() const noexcept { return outputAnalyzer_.getLatestSnapshot(); }
     ai_master::ChainMeterSnapshot getChainMeters() const noexcept;
@@ -47,13 +50,17 @@ public:
     double getCurrentSampleRate() const noexcept { return currentSampleRate_.load(std::memory_order_acquire); }
     int getCurrentBlockSize() const noexcept { return currentBlockSize_.load(std::memory_order_acquire); }
     bool loadOnnxModelFile(const juce::File& file);
+    void unloadOnnxModel();
     void applyBroadcastPreset(int presetIndex);
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
 private:
-    void run() override; // Background Analysis + AI Adaptive Thread
+    void run() override; // Background Control, Analysis & AI Adaptive Thread
+    void parameterChanged(const juce::String& parameterID, float newValue) override;
+    void handleAsyncUpdate() override; // JUCE Message Thread host latency update
     ai_master::MasteringChainSettings readUserSettingsSnapshot() const noexcept;
+    static const std::vector<juce::String>& getAllParameterIds();
 
     juce::AudioProcessorValueTreeState apvts_;
 
@@ -62,7 +69,7 @@ private:
     ai_master::RealtimeAnalyzer outputAnalyzer_;
     ai_master::AdaptiveBroadcastController aiController_;
 
-    // Pre-bound atomic parameter pointers (looked up once in constructor; zero strings/maps in processBlock)
+    // Pre-bound atomic parameter pointers (looked up once in constructor; zero strings/maps during audio)
     std::atomic<float>* pGlobalBypass_ = nullptr;
     std::atomic<float>* pEmergencyLimiter_ = nullptr;
     std::atomic<float>* pInputGainDb_ = nullptr;
@@ -107,17 +114,22 @@ private:
 
     std::atomic<double> currentSampleRate_{ 48000.0 };
     std::atomic<int> currentBlockSize_{ 512 };
-    std::atomic<int> lastLatencySamples_{ 0 };
-    uint64_t lastAppliedAiVersion_ = 0;
+    std::atomic<bool> userParamsDirty_{ true };
+    std::atomic<int> pendingHostLatency_{ 0 };
+
+    // Control-thread bookkeeping
+    uint64_t snapshotSeq_ = 1;
+    uint64_t lastWorkerAiVer_ = 0;
+    bool lastWorkerAiEnabled_ = true;
+    int lastWorkerPresetIdx_ = 5;
+    int lastPublishedLatency_ = -1;
     int currentProgram_ = 5;
 
-    // Lock-free double-buffered meter snapshot for GUI
-    std::array<ai_master::ChainMeterSnapshot, 2> meterBuffers_{};
-    std::atomic<int> meterIdx_{ 0 };
-
-    // Protects AI status string read by GUI from worker thread only (never touched by audio thread)
-    juce::CriticalSection aiUiLock_;
-    ai_master::AdaptiveControllerStatus cachedAiStatus_;
+    // Wait-free SPSC triple buffers:
+    //  - chainTripleBuffer_: Control worker thread (writer) -> Audio thread (reader)
+    //  - meterTripleBuffer_: Audio thread (writer) -> GUI thread (reader)
+    ai_master::WaitFreeTripleBuffer<ai_master::PreparedChainSnapshot> chainTripleBuffer_;
+    mutable ai_master::WaitFreeTripleBuffer<ai_master::ChainMeterSnapshot> meterTripleBuffer_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AIMasteringAudioProcessor)
 };

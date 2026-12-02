@@ -69,6 +69,7 @@ public:
 
         blockSamplePeak_ = 0.0f;
         blockTruePeak_ = 0.0f;
+        subBlockTruePeak_ = 0.0f;
         clippedTotal_ = 0;
         snapshot_ = LoudnessSnapshot{};
     }
@@ -102,6 +103,7 @@ public:
             histR_[7] = R;
             const float tp = std::max(sincTruePeak4x(histL_), sincTruePeak4x(histR_));
             if (tp > localTruePeak) localTruePeak = tp;
+            if (tp > subBlockTruePeak_) subBlockTruePeak_ = tp;
 
             // K-weighting stage 1 & 2
             float kL = L, kR = R;
@@ -265,12 +267,13 @@ private:
             ? static_cast<float>(std::clamp(accLR_ / denom, -1.0, 1.0))
             : 1.0f;
 
+        const float subTpDb = gainToDb(subBlockTruePeak_, -70.0f);
         snapshot_.momentaryLufs = std::max(-70.0f, momentaryLufs);
         snapshot_.shortTermLufs = std::max(-70.0f, shortTermLufs);
         snapshot_.integratedLufs = std::max(-70.0f, integratedLufs);
         snapshot_.lraLu = lraLu;
         snapshot_.rmsDb = rmsDb;
-        snapshot_.crestFactorDb = std::max(0.0f, snapshot_.truePeakDb - rmsDb);
+        snapshot_.crestFactorDb = (rmsDb > -69.5f) ? std::max(0.0f, subTpDb - rmsDb) : 0.0f;
         snapshot_.correlation = corr;
         snapshot_.midDb = midDb;
         snapshot_.sideDb = sideDb;
@@ -284,6 +287,7 @@ private:
         accL2_ = 0.0;
         accR2_ = 0.0;
         accCount_ = 0;
+        subBlockTruePeak_ = 0.0f;
     }
 
     // Exact sample-rate-invariant ITU-R BS.1770-4 K-Weighting bilinear transform
@@ -351,6 +355,7 @@ private:
 
     float blockSamplePeak_ = 0.0f;
     float blockTruePeak_ = 0.0f;
+    float subBlockTruePeak_ = 0.0f;
     uint32_t clippedTotal_ = 0;
 
     LoudnessSnapshot snapshot_;
