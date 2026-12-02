@@ -1,5 +1,6 @@
 import { MASTERING_WORKLET_CODE } from './workletCode';
 import {
+  InputChannelMode,
   LiveTelemetry,
   MasteringChainParams,
   MonitorMode,
@@ -55,7 +56,10 @@ export class MasteringEngine {
   private refSource: AudioBufferSourceNode | null = null;
   private liveStream: MediaStream | null = null;
   private liveSource: MediaStreamAudioSourceNode | null = null;
+  private liveSplitter: ChannelSplitterNode | null = null;
+  private liveMerger: ChannelMergerNode | null = null;
   private liveActive = false;
+  private inputChannelMode: InputChannelMode = 'stereo';
   private speakerMonitorMuted = false;
 
   private inputGainNode: GainNode | null = null;
@@ -180,6 +184,21 @@ export class MasteringEngine {
 
   getSampleRate(): number {
     return this.ctx?.sampleRate ?? 48000;
+  }
+
+  getEngineStats(): { sampleRate: number; baseLatencyMs: number; inputChannelMode: InputChannelMode } {
+    return {
+      sampleRate: this.ctx?.sampleRate ?? 48000,
+      baseLatencyMs: (this.ctx?.baseLatency ?? 0.01) * 1000,
+      inputChannelMode: this.inputChannelMode,
+    };
+  }
+
+  setInputChannelMode(mode: InputChannelMode) {
+    this.inputChannelMode = mode;
+    if (this.liveActive && this.liveSource) {
+      this.wireLiveChannelRouting();
+    }
   }
 
   async decodeAudioFile(file: File): Promise<AudioBuffer> {
@@ -328,24 +347,55 @@ export class MasteringEngine {
 
     const stream = await navigator.mediaDevices.getUserMedia(constraints);
     const source = ctx.createMediaStreamSource(stream);
-    if (this.inputGainNode && this.bypassBusGain) {
-      source.connect(this.inputGainNode);
-      source.connect(this.bypassBusGain);
-    }
     this.liveStream = stream;
     this.liveSource = source;
     this.liveActive = true;
+    this.wireLiveChannelRouting();
     this.resetMeters();
+  }
+
+  private wireLiveChannelRouting() {
+    if (!this.ctx || !this.liveSource || !this.inputGainNode || !this.bypassBusGain) return;
+    try {
+      this.liveSource.disconnect();
+      this.liveSplitter?.disconnect();
+      this.liveMerger?.disconnect();
+    } catch {
+      // ignore
+    }
+
+    if (this.inputChannelMode === 'stereo') {
+      this.liveSplitter = null;
+      this.liveMerger = null;
+      this.liveSource.connect(this.inputGainNode);
+      this.liveSource.connect(this.bypassBusGain);
+      return;
+    }
+
+    const splitter = this.ctx.createChannelSplitter(2);
+    const merger = this.ctx.createChannelMerger(2);
+    const chIdx = this.inputChannelMode === 'right_mono' ? 1 : 0;
+    this.liveSource.connect(splitter);
+    splitter.connect(merger, chIdx, 0);
+    splitter.connect(merger, chIdx, 1);
+    merger.connect(this.inputGainNode);
+    merger.connect(this.bypassBusGain);
+    this.liveSplitter = splitter;
+    this.liveMerger = merger;
   }
 
   stopLiveInput() {
     if (this.liveSource) {
       try {
         this.liveSource.disconnect();
+        this.liveSplitter?.disconnect();
+        this.liveMerger?.disconnect();
       } catch {
         // ignore
       }
       this.liveSource = null;
+      this.liveSplitter = null;
+      this.liveMerger = null;
     }
     if (this.liveStream) {
       this.liveStream.getTracks().forEach((t) => t.stop());

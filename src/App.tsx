@@ -24,10 +24,12 @@ import {
 } from './ai/presets';
 import { computeAdaptiveMaster } from './ai/MasteringAI';
 import { stepLiveBroadcastAi } from './ai/LiveBroadcastAI';
+import { extractLiveBroadcastTensor, sharedOnnxBackend } from './ai/onnxInterface';
 import {
   AiMasteringResult,
   BroadcastPreset,
   EqBandParams,
+  InputChannelMode,
   LiveAiStatus,
   LiveTelemetry,
   MasteringChainParams,
@@ -101,9 +103,11 @@ export default function App() {
   const [speakerMonitorMuted, setSpeakerMonitorMuted] = useState<boolean>(true);
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [inputChannelMode, setInputChannelMode] = useState<InputChannelMode>('stereo');
   const [activeBroadcastPresetId, setActiveBroadcastPresetId] = useState<string | null>(BROADCAST_PRESETS[5].id);
   const [liveAiStatus, setLiveAiStatus] = useState<LiveAiStatus>(INITIAL_LIVE_AI_STATUS);
   const [sessionSeconds, setSessionSeconds] = useState<number>(0);
+  const [onnxModelName, setOnnxModelName] = useState<string | null>(null);
 
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -166,14 +170,30 @@ export default function App() {
       return;
     }
     const preset = BROADCAST_PRESETS.find((p) => p.id === activeBroadcastPresetId) ?? BROADCAST_PRESETS[5];
-    const aiTimer = window.setInterval(() => {
+    let cancelled = false;
+    const aiTimer = window.setInterval(async () => {
+      let onnxDelta: Float32Array | null = null;
+      if (sharedOnnxBackend.isModelLoaded) {
+        try {
+          const features = extractLiveBroadcastTensor(
+            telemetryRef.current,
+            preset.targetLufs,
+            preset.maxTruePeakDb
+          );
+          onnxDelta = await sharedOnnxBackend.runFeatureVector(features);
+        } catch {
+          onnxDelta = null;
+        }
+      }
+      if (cancelled) return;
       setLiveAiStatus((prev) => {
         const res = stepLiveBroadcastAi(
           paramsRef.current,
           telemetryRef.current,
           preset.targetLufs,
           preset.maxTruePeakDb,
-          prev
+          prev,
+          onnxDelta
         );
         if (res.nextParams !== paramsRef.current) {
           setParams(res.nextParams);
@@ -181,7 +201,10 @@ export default function App() {
         return res.status;
       });
     }, 300);
-    return () => window.clearInterval(aiTimer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(aiTimer);
+    };
   }, [activeTab, activeBroadcastPresetId, liveAiStatus.enabled, isLiveMicActive, isPlaying]);
 
   const showNotice = useCallback((kind: 'info' | 'error', text: string) => {
@@ -438,6 +461,29 @@ export default function App() {
     setActiveBroadcastPresetId(preset.id);
     setActivePresetId(null);
     showNotice('info', `Broadcast preset loaded: ${preset.name} (${preset.targetLufs.toFixed(1)} LUFS).`);
+  };
+
+  const handleChangeInputChannelMode = (mode: InputChannelMode) => {
+    setInputChannelMode(mode);
+    engine.setInputChannelMode(mode);
+  };
+
+  const handleUploadOnnxModel = async (file: File) => {
+    try {
+      const buf = await file.arrayBuffer();
+      await sharedOnnxBackend.loadModelBuffer(buf, file.name);
+      setOnnxModelName(file.name);
+      showNotice('info', `Loaded ONNX model "${file.name}" for live adaptive inference.`);
+    } catch (err) {
+      setOnnxModelName(null);
+      showNotice('error', `ONNX load failed (using Rule-Based fallback): ${(err as Error).message}`);
+    }
+  };
+
+  const handleUnloadOnnxModel = () => {
+    sharedOnnxBackend.unloadModel();
+    setOnnxModelName(null);
+    showNotice('info', 'Unloaded ONNX model — reverted to Rule-Based Adaptive Baseline.');
   };
 
   const handleToggleLiveAi = () => {
@@ -836,15 +882,20 @@ export default function App() {
             speakerMonitorMuted={speakerMonitorMuted}
             audioDevices={audioDevices}
             selectedDeviceId={selectedDeviceId}
+            inputChannelMode={inputChannelMode}
             activeBroadcastPresetId={activeBroadcastPresetId}
             liveAiStatus={liveAiStatus}
             sessionSeconds={sessionSeconds}
+            onnxModelName={onnxModelName}
             onSelectDevice={setSelectedDeviceId}
+            onChangeInputChannelMode={handleChangeInputChannelMode}
             onToggleLiveMic={handleToggleLiveMic}
             onStartBroadcastDemo={handleStartBroadcastDemo}
             onToggleSpeakerMute={handleToggleSpeakerMute}
             onSelectBroadcastPreset={handleSelectBroadcastPreset}
             onToggleLiveAi={handleToggleLiveAi}
+            onUploadOnnxModel={handleUploadOnnxModel}
+            onUnloadOnnxModel={handleUnloadOnnxModel}
             onChangeParams={(next) => {
               setActivePresetId(null);
               setParams(next);

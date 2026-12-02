@@ -41,10 +41,10 @@ export const JuceVst3Panel: React.FC = () => {
       <div className="bg-[#12161B] border border-[#222933] rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="max-w-3xl">
           <h2 className="text-base font-semibold text-[#E6EAF0]">
-            JUCE 8 / C++20 VST3 Architecture &amp; Windows 11 Build Guide
+            Native JUCE 8 / C++20 VST3 &amp; Standalone Project (<code className="font-mono text-amber-400">Native/</code>)
           </h2>
           <p className="text-sm text-[#9AA5B4] mt-1">
-            Because a browser sandbox cannot run MSVC/CMake to emit a native Windows <code className="font-mono text-sky-300">.vst3</code> binary, the full JUCE CMake project structure, 1:1 DSP chain, BS.1770 meter, and <code className="font-mono text-sky-300">IMasteringInferenceEngine</code> (Rule-Based Baseline + ONNX Runtime C++ adapter) are provided below for Visual Studio 2022 on Windows 11.
+            All native C++20 DSP, BS.1770 analysis, lock-free AI controller, and JUCE plugin sources live directly in the <code className="font-mono text-sky-300">/Native/</code> repository directory below and are verified with headless C++ unit &amp; soak tests. Windows <code className="font-mono text-sky-300">.vst3</code> / <code className="font-mono text-sky-300">.exe</code> compilation requires CMake + Visual Studio 2022 on Windows 11 (see <code className="font-mono text-emerald-300">BUILD_WINDOWS.md</code>).
           </p>
         </div>
 

@@ -178,6 +178,8 @@ export interface BroadcastPreset {
   params: MasteringChainParams;
 }
 
+export type InputChannelMode = 'stereo' | 'left_mono' | 'right_mono';
+
 export type LiveInputSourceType =
   | 'microphone'
   | 'broadcast_demo_voice_music'
@@ -200,6 +202,9 @@ export interface LiveAiStatus {
   issues: LiveAiIssueDetection;
   activeAdjustmentSummary: string;
   usingFallback: boolean;
+  backendName?: string;
+  neuralModelLoaded?: boolean;
+  silenceGated?: boolean;
 }
 
 export interface TrackSpectralProfile {

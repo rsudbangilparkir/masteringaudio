@@ -2,6 +2,7 @@ import React from 'react';
 import {
   BroadcastPreset,
   EqBandParams,
+  InputChannelMode,
   LiveAiStatus,
   LiveTelemetry,
   MasteringChainParams,
@@ -10,7 +11,7 @@ import {
 import { BROADCAST_PRESETS } from '../ai/presets';
 import { MasteringEngine } from '../audio/MasteringEngine';
 import { SpectrumEqCanvas } from './SpectrumEqCanvas';
-import { Mic, MicOff, Radio, ShieldAlert, Volume2, VolumeX, Power } from 'lucide-react';
+import { Mic, MicOff, Radio, ShieldAlert, Volume2, VolumeX, Power, Upload } from 'lucide-react';
 
 interface LiveBroadcastPanelProps {
   engine: MasteringEngine;
@@ -21,15 +22,20 @@ interface LiveBroadcastPanelProps {
   speakerMonitorMuted: boolean;
   audioDevices: MediaDeviceInfo[];
   selectedDeviceId: string;
+  inputChannelMode: InputChannelMode;
   activeBroadcastPresetId: string | null;
   liveAiStatus: LiveAiStatus;
   sessionSeconds: number;
+  onnxModelName: string | null;
   onSelectDevice: (id: string) => void;
+  onChangeInputChannelMode: (mode: InputChannelMode) => void;
   onToggleLiveMic: () => void;
   onStartBroadcastDemo: (variant: 'indonesian_pop' | 'dangdut_koplo' | 'electronic_club') => void;
   onToggleSpeakerMute: () => void;
   onSelectBroadcastPreset: (preset: BroadcastPreset) => void;
   onToggleLiveAi: () => void;
+  onUploadOnnxModel: (file: File) => void;
+  onUnloadOnnxModel: () => void;
   onChangeParams: (next: MasteringChainParams) => void;
   onUpdateEqBand: (index: number, patch: Partial<EqBandParams>) => void;
   onResetMeters: () => void;
@@ -61,19 +67,25 @@ export const LiveBroadcastPanel: React.FC<LiveBroadcastPanelProps> = ({
   speakerMonitorMuted,
   audioDevices,
   selectedDeviceId,
+  inputChannelMode,
   activeBroadcastPresetId,
   liveAiStatus,
   sessionSeconds,
+  onnxModelName,
   onSelectDevice,
+  onChangeInputChannelMode,
   onToggleLiveMic,
   onStartBroadcastDemo,
   onToggleSpeakerMute,
   onSelectBroadcastPreset,
   onToggleLiveAi,
+  onUploadOnnxModel,
+  onUnloadOnnxModel,
   onChangeParams,
   onUpdateEqBand,
   onResetMeters,
 }) => {
+  const engineStats = engine.getEngineStats();
   const isStreamRunning = isLiveMicActive || isPlayingDemoStream;
   const activePreset =
     BROADCAST_PRESETS.find((p) => p.id === activeBroadcastPresetId) ?? BROADCAST_PRESETS[5];
@@ -130,13 +142,24 @@ export const LiveBroadcastPanel: React.FC<LiveBroadcastPanelProps> = ({
               ))}
             </select>
 
+            <select
+              aria-label="Audio input channel routing"
+              value={inputChannelMode}
+              onChange={(e) => onChangeInputChannelMode(e.target.value as InputChannelMode)}
+              className="bg-[#0E1217] border border-[#27303D] rounded-md px-2.5 py-2 text-xs text-[#CBD5E1] focus:outline-none focus:border-amber-500"
+            >
+              <option value="stereo">Ch 1+2 (Stereo)</option>
+              <option value="left_mono">Ch 1 (Mono L)</option>
+              <option value="right_mono">Ch 2 (Mono R)</option>
+            </select>
+
             <button
               type="button"
               onClick={() => onStartBroadcastDemo('indonesian_pop')}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#334155] bg-[#171D26] hover:bg-[#1E2632] text-xs font-medium text-[#E6EAF0] whitespace-nowrap transition-colors"
             >
               <Radio className="w-3.5 h-3.5 text-sky-400" />
-              <span>Continuous Broadcast Feed</span>
+              <span>Broadcast Demo Feed (Loop)</span>
             </button>
 
             <button
@@ -201,13 +224,15 @@ export const LiveBroadcastPanel: React.FC<LiveBroadcastPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#1E2530] text-xs text-[#9AA5B4]">
           <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
             <span className={isStreamRunning ? 'text-emerald-400 font-semibold' : 'text-[#7D899B]'}>
-              {isLiveMicActive ? 'LIVE INPUT STREAMING' : isPlayingDemoStream ? 'CONTINUOUS BROADCAST STREAM' : 'STANDBY'}
+              {isLiveMicActive ? 'LIVE HARDWARE INPUT STREAMING' : isPlayingDemoStream ? 'BROADCAST DEMO FEED ACTIVE' : 'STANDBY'}
             </span>
+            <span aria-hidden="true">·</span>
+            <span>{(engineStats.sampleRate / 1000).toFixed(1)} kHz</span>
             <span aria-hidden="true">·</span>
             <span>Uptime {formatDuration(sessionSeconds)}</span>
             <span aria-hidden="true">·</span>
             <span>
-              Latency {telemetry.latencySamples} smp ({telemetry.latencyMs.toFixed(2)} ms)
+              Latency {telemetry.latencySamples} smp ({(telemetry.latencyMs + engineStats.baseLatencyMs).toFixed(2)} ms)
             </span>
             <span aria-hidden="true">·</span>
             <span className={telemetry.clippingDetected || telemetry.clippingCount > 0 ? 'text-red-400' : 'text-[#9AA5B4]'}>
@@ -326,9 +351,34 @@ export const LiveBroadcastPanel: React.FC<LiveBroadcastPanelProps> = ({
           </div>
 
           <div className="bg-[#0E1217] border border-[#1E2530] rounded p-2.5 text-xs">
-            <div className="flex justify-between text-[11px] font-mono text-[#7D899B] mb-1">
-              <span>AI Adaptive Thread</span>
-              <span>Updates: {liveAiStatus.adaptationCount}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#7D899B] mb-1">
+              <span>{onnxModelName ? `ONNX: ${onnxModelName}` : 'Engine: Rule-Based Fallback'}</span>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#2C3644] bg-[#161C24] hover:text-white cursor-pointer text-[10px]">
+                  <Upload className="w-3 h-3 text-sky-400" />
+                  <span>{onnxModelName ? 'Replace .onnx' : 'Load .onnx'}</span>
+                  <input
+                    type="file"
+                    accept=".onnx"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onUploadOnnxModel(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                {onnxModelName && (
+                  <button
+                    type="button"
+                    onClick={onUnloadOnnxModel}
+                    className="px-1.5 py-0.5 rounded border border-[#2C3644] text-[10px] text-[#9AA5B4] hover:text-white"
+                  >
+                    Unload
+                  </button>
+                )}
+                <span>Updates: {liveAiStatus.adaptationCount}</span>
+              </div>
             </div>
             <p className="text-[11px] text-[#CBD5E1] leading-snug">{liveAiStatus.activeAdjustmentSummary}</p>
             <div className="flex flex-wrap gap-x-3 gap-y-1 mt-2 text-[10px] font-mono">
@@ -526,6 +576,25 @@ export const LiveBroadcastPanel: React.FC<LiveBroadcastPanelProps> = ({
                 style={{ left: `${Math.max(2, Math.min(98, corrPct))}%` }}
               />
             </div>
+          </div>
+
+          {/* Live Gain Reduction Meters */}
+          <div className="bg-[#0E1217] border border-[#1E2530] rounded p-2.5 flex flex-col gap-1.5 text-[11px] font-mono tabular-nums">
+            <div className="text-[#7D899B] mb-0.5">Active Gain Reduction</div>
+            {[
+              { label: 'DynEQ (L / H)', val: Math.min(telemetry.dynEqGr1, telemetry.dynEqGr2) },
+              { label: 'MB Low', val: telemetry.mbGrLow },
+              { label: 'MB Mid / High', val: Math.min(telemetry.mbGrMid, telemetry.mbGrHigh) },
+              { label: 'Broadband / Glue', val: Math.min(telemetry.broadbandGr, telemetry.glueGr) },
+              { label: 'TP Limiter', val: telemetry.limiterGr },
+            ].map((gr) => (
+              <div key={gr.label} className="flex justify-between items-center">
+                <span className="text-[#9AA5B4]">{gr.label}</span>
+                <span className={gr.val < -0.5 ? 'text-amber-400' : 'text-[#CBD5E1]'}>
+                  {gr.val.toFixed(1)} dB
+                </span>
+              </div>
+            ))}
           </div>
         </section>
       </div>
